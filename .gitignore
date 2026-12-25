@@ -1,0 +1,5 @@
+/target
+config.json
+config.broken.json
+error.log
+/dist
