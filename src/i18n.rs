@@ -20,6 +20,20 @@ const LANGUAGES: [(u16, &str, &str); 10] = [
     (0x04, "zh", include_str!("../lang/zh.txt")),
 ];
 
+/// Языки приложения и перевода: код и название на самом языке.
+pub const NAMES: [(&str, &str); 10] = [
+    ("en", "English"),
+    ("uk", "Українська"),
+    ("ru", "Русский"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("it", "Italiano"),
+    ("pl", "Polski"),
+    ("pt", "Português"),
+    ("zh", "中文"),
+];
+
 pub struct Table {
     pub code: &'static str,
     texts: Vec<&'static str>,
@@ -131,7 +145,6 @@ keys! {
     Copy,
     CopySnip,
     SaveAs,
-    Save,
     Cancel,
     Undo,
     Redo,
@@ -280,6 +293,38 @@ keys! {
     AboutVersion,
     AboutWhat,
     AboutPage,
+    Ok,
+    Apply,
+    ServiceLocal,
+    TargetLabel,
+    TargetAuto,
+    AutoDownload,
+    LocalNote,
+    LocalModels,
+    LocalNone,
+    MyMemoryNote,
+    ReaderLabel,
+    ReaderModel,
+    ReaderWindows,
+    KeyOptional,
+    CheckSees,
+    CheckBlind,
+    CheckUseWindows,
+    CheckUseModel,
+    AskModel,
+    Download,
+    LoadingModel,
+    ErrModel,
+    ErrDamaged,
+    ErrCpu,
+    ErrLanguage,
+    SameLanguage,
+    SetUpAi,
+    ErrDayLimit,
+    AddLanguage,
+    AboutSupport,
+    TranslateTip,
+    RememberPlace,
 }
 
 #[cfg(test)]

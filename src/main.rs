@@ -17,6 +17,8 @@ mod home;
 mod hotkey;
 mod http;
 mod i18n;
+mod language;
+mod local;
 mod ocr;
 mod overlay;
 mod panel;
@@ -30,6 +32,7 @@ mod strip;
 #[cfg(test)]
 mod tests;
 mod track;
+mod translate;
 mod util;
 mod win;
 

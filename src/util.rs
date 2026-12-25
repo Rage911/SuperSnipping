@@ -27,6 +27,10 @@ pub const WM_TRAY: u32 = WM_APP + 4;
 pub const WM_COMBO: u32 = WM_APP + 5;
 /// Сработала горячая клавиша, пойманная перехватчиком (wparam = номер действия).
 pub const WM_HOOKED: u32 = WM_APP + 6;
+/// Закреплённая область появилась, сдвинулась или исчезла.
+pub const WM_AREA: u32 = WM_APP + 11;
+/// Настройки изменились: окнам пора обновить кнопки.
+pub const WM_NEW_SETTINGS: u32 = WM_APP + 10;
 /// Вторая копия программы просит начать снимок.
 pub const WM_SECOND_LAUNCH: u32 = WM_APP + 7;
 
@@ -180,6 +184,24 @@ pub fn place_beside(area: &RECT, cw: i32, ch: i32, gap: i32) -> RECT {
     }
 }
 
+/// Запомненное место окна. Монитор могли отключить или сменить, поэтому окно целиком
+/// возвращается на ближайший экран.
+pub fn fit_place((x, y, w, h): (i32, i32, i32, i32)) -> RECT {
+    let r = rect(x, y, w, h);
+    // У окна есть невидимые края: прижатое к краю экрана, оно немного выходит за него.
+    fit_into(&r, &inflate(&work_area(&r), 8))
+}
+
+fn fit_into(r: &RECT, wa: &RECT) -> RECT {
+    let (w, h) = (rw(r).min(rw(wa)), rh(r).min(rh(wa)));
+    rect(
+        r.left.clamp(wa.left, wa.right - w),
+        r.top.clamp(wa.top, wa.bottom - h),
+        w,
+        h,
+    )
+}
+
 /// Отправляет окну сообщение; безопасно вызывать из фонового потока.
 pub fn post(hwnd: isize, msg: u32, wp: usize, lp: isize) {
     unsafe {
@@ -264,6 +286,23 @@ mod tests {
             .collect();
         assert_eq!(names, ["Снимок.webp", "Снимок (2).webp", "Снимок (3).webp"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remembered_window_stays_on_the_screen() {
+        let wa = rect(0, 0, 1000, 700);
+        assert_eq!(
+            fit_into(&rect(50, 60, 400, 300), &wa),
+            rect(50, 60, 400, 300)
+        );
+        assert_eq!(
+            fit_into(&rect(900, 650, 400, 300), &wa),
+            rect(600, 400, 400, 300)
+        );
+        assert_eq!(
+            fit_into(&rect(-3000, 10, 1200, 900), &wa),
+            rect(0, 0, 1000, 700)
+        );
     }
 
     #[test]

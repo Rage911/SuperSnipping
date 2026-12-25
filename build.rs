@@ -11,6 +11,7 @@ fn main() {
         "dxgi.dll",
         "winhttp.dll",
         "comdlg32.dll",
+        "elscore.dll",
     ] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
     }

@@ -1,8 +1,9 @@
 //! Сердце программы: трей, горячие клавиши и связь между окнами.
 
 use crate::animate::{Scene, Style};
+use crate::api::Access;
 use crate::clip::{self, Clip, Made};
-use crate::config::{Config, Drawing, Loaded, data_dir};
+use crate::config::{Config, Drawing, LAYOUT, Loaded, Service, data_dir};
 use crate::edit::Mark;
 use crate::home::Home;
 use crate::hotkey::{self, Combo};
@@ -73,6 +74,8 @@ pub struct App {
     leaving: Cell<bool>,
     lingering: Cell<bool>,
     chat: RefCell<Option<Rc<Panel>>>,
+    /// Окно, в котором переводятся все новые снимки, пока зажата кнопка «Перевести».
+    follower: RefCell<Option<Rc<Panel>>>,
     settings: RefCell<Option<Rc<Settings>>>,
     /// Режим, который начнётся, когда погаснет меню трея.
     pending: Cell<Mode>,
@@ -209,14 +212,17 @@ pub fn update_cfg(f: impl FnOnce(&mut Config)) {
     }
 }
 
+/// Меняет способ перевода и сообщает об этом остальным окнам.
+pub fn choose(f: impl FnOnce(&mut Config)) {
+    update_cfg(f);
+    win::tell_all(WM_NEW_SETTINGS);
+}
+
 pub fn apply_settings(c: Config) -> std::io::Result<()> {
     set_cfg(c)?;
 
     apply_hotkeys();
-    let chat = app().chat.borrow().clone();
-    if let Some(p) = chat {
-        p.refresh_buttons();
-    }
+    win::tell_all(WM_NEW_SETTINGS);
     if let Some(h) = home() {
         h.buttons();
     }
@@ -242,7 +248,7 @@ pub fn start() -> Result<()> {
     let path = data_dir().join("config.json");
     let (mut first_run, mut keep_old, mut warning) = (false, false, None);
     let cfg = match Config::load(&path) {
-        Loaded::Ok(c) => c,
+        Loaded::Ok(c) => newer(c),
         Loaded::First(c) => {
             first_run = true;
             c
@@ -270,6 +276,7 @@ pub fn start() -> Result<()> {
         leaving: Cell::new(false),
         lingering: Cell::new(false),
         chat: RefCell::default(),
+        follower: RefCell::default(),
         settings: RefCell::default(),
         pending: Cell::new(Mode::Snip),
         taskbar_created: unsafe { RegisterWindowMessageW(wide!("TaskbarCreated")) },
@@ -303,6 +310,23 @@ pub fn start() -> Result<()> {
         notify(t(key));
     }
     Ok(())
+}
+
+/// Переводит настройки прошлой версии на новый вид. Сервисом по умолчанию там был Claude, и без
+/// ключа он не работал: теперь на его месте перевод без интернета.
+fn newer(mut c: Config) -> Config {
+    if c.layout < LAYOUT {
+        c.layout = LAYOUT;
+        for s in Service::ALL {
+            if let Some(e) = c.endpoint_mut(s) {
+                e.remember();
+            }
+        }
+        if !Access::from(&c, c.service).is_some_and(|a| a.ready()) {
+            c.service = Service::Local;
+        }
+    }
+    c
 }
 
 // ---- Трей ----
@@ -367,11 +391,13 @@ fn tray_menu(x: i32, y: i32) {
         (6, t(T::OpenWindow).to_string(), false),
         (0, String::new(), false),
     ];
-    for (i, p) in c.prompts.iter().enumerate() {
-        items.push((100 + i, p.name.clone(), i == c.prompt));
+    if c.service.is_ai() {
+        for (i, p) in c.prompts.iter().enumerate() {
+            items.push((100 + i, p.name.clone(), i == c.prompt));
+        }
+        items.push((0, String::new(), false));
     }
     items.extend([
-        (0, String::new(), false),
         (4, t(T::Settings).to_string(), false),
         (7, t(T::About).to_string(), false),
         (5, t(T::Exit).to_string(), false),
@@ -390,11 +416,7 @@ fn tray_menu(x: i32, y: i32) {
         6 => open_home(),
         7 => about(a.hwnd.get()),
         n if n >= 100 => {
-            update_cfg(|c| c.prompt = (n - 100).min(c.prompts.len() - 1));
-            let chat = a.chat.borrow().clone();
-            if let Some(p) = chat {
-                p.refresh_buttons();
-            }
+            choose(|c| c.prompt = (n - 100).min(c.prompts.len() - 1));
         }
         _ => {}
     }
@@ -418,11 +440,14 @@ pub fn begin(mode: Mode) {
     let a = app();
     a.return_to.set(unsafe { GetForegroundWindow() });
     if let Some(h) = home() {
-        // Своё окно на снимке не нужно. Ждём, пока оно действительно исчезнет с экрана.
         win::cloak(h.hwnd(), true);
-        unsafe {
-            let _ = DwmFlush();
-        }
+    }
+    if let Some(p) = follower() {
+        win::cloak(p.hwnd(), true);
+    }
+    // Свои окна на снимке не нужны. Ждём, пока они действительно исчезнут с экрана.
+    unsafe {
+        let _ = DwmFlush();
     }
     if let Err(e) = overlay::open(mode) {
         cancelled(true);
@@ -430,10 +455,17 @@ pub fn begin(mode: Mode) {
     }
 }
 
-/// Возвращает на экран главное окно, спрятанное на время снимка.
+fn follower() -> Option<Rc<Panel>> {
+    app().follower.borrow().clone()
+}
+
+/// Возвращает на экран окна, спрятанные на время снимка.
 fn uncover() {
     if let Some(h) = home() {
         win::cloak(h.hwnd(), false);
+    }
+    if let Some(p) = follower() {
+        win::cloak(p.hwnd(), false);
     }
 }
 
@@ -486,10 +518,14 @@ pub fn captured(mode: Mode, at: RECT, shot: Shot) {
                     return notify(&e.message());
                 }
             };
+            let next = cfg().translate_all.then(|| shot.clone());
             h.put(at, shot, saved, copied);
             uncover();
             let elsewhere = !from_home && give_focus_back();
             h.present(!elsewhere);
+            if let Some(s) = next {
+                translate_next(win::window_rect(h.hwnd()), s);
+            }
         }
         Mode::Translate => {
             cancelled(true);
@@ -645,6 +681,17 @@ pub fn translate(at: RECT, shot: Shot) {
     }
 }
 
+/// Переводит снимок в окне, общем для всех снимков подряд; если его закрыли, открывает снова.
+pub fn translate_next(at: RECT, shot: Shot) {
+    if let Some(p) = follower() {
+        return p.next(&at, shot);
+    }
+    match Panel::follow(&at, shot) {
+        Ok(p) => *app().follower.borrow_mut() = Some(p),
+        Err(e) => report(&e.message()),
+    }
+}
+
 pub fn read_text(at: RECT, shot: Shot) {
     if let Err(e) = Panel::text(&at, shot) {
         report(&e.message());
@@ -660,6 +707,12 @@ pub fn pin(at: RECT) {
         Ok(p) => *app().chat.borrow_mut() = Some(p),
         Err(e) => report(&e.message()),
     }
+    win::tell_all(WM_AREA);
+}
+
+/// Где сейчас закреплённая область. Окна с текстом не должны попадать в её снимки.
+pub fn pinned_area() -> Option<RECT> {
+    app().chat.borrow().as_ref().and_then(|p| p.area())
 }
 
 pub fn panel_closed(p: &Panel) {
@@ -672,12 +725,17 @@ pub fn panel_closed(p: &Panel) {
     if ours {
         let gone = a.chat.borrow_mut().take();
         drop(gone);
+        win::tell_all(WM_AREA);
         // Окно сворачивалось, чтобы не закрывать область; теперь ему ничто не мешает.
         if let Some(h) = home()
             && h.aside()
         {
             h.present(true);
         }
+    }
+    if follower().is_some_and(|f| std::ptr::eq(&*f, p)) {
+        let gone = a.follower.borrow_mut().take();
+        drop(gone);
     }
     a.panels.set(a.panels.get().saturating_sub(1));
     quit_if_done();
@@ -858,6 +916,20 @@ fn ask_path(owner: HWND, start: &str, exts: &[&str], chosen: usize) -> Option<Pa
         s.push(format!(".{e}"));
         PathBuf::from(s)
     })
+}
+
+/// Открывает параметры Windows, где добавляют языки вместе с распознаванием текста.
+pub fn add_language() {
+    unsafe {
+        ShellExecuteW(
+            None,
+            wide!("open"),
+            wide!("ms-settings:regionlanguage"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 pub fn show_in_folder(p: &Path) {
@@ -1163,12 +1235,7 @@ impl Handler for App {
                     win::destroy(hwnd);
                 }
             }
-            WM_FRAME_MOVED => {
-                let chat = self.chat.borrow().clone();
-                if let Some(p) = chat {
-                    p.hide_from_capture();
-                }
-            }
+            WM_FRAME_MOVED => win::tell_all(WM_AREA),
             WM_EVENTS => {
                 while let Ok(n) = self.notes.try_recv() {
                     // Если панель, начавшая запись, ещё открыта, результат покажет она сама.

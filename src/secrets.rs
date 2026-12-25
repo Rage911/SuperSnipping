@@ -7,12 +7,19 @@ use windows::core::{PWSTR, Result};
 
 fn target(s: Service) -> Vec<u16> {
     w(match s {
+        Service::Local => "SuperSnipping/local",
+        Service::MyMemory => "SuperSnipping/mymemory",
         Service::Claude => "SuperSnipping/claude",
+        Service::OpenRouter => "SuperSnipping/openrouter",
+        Service::LmStudio => "SuperSnipping/lmstudio",
         Service::OpenAi => "SuperSnipping/openai",
     })
 }
 
 pub fn load(s: Service) -> String {
+    if !s.is_ai() {
+        return String::new();
+    }
     let name = target(s);
     unsafe {
         let mut p = std::ptr::null_mut();

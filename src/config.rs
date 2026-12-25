@@ -12,11 +12,60 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_RoamingAppData, SHGetKnownFolderPath};
 use windows::core::GUID;
 
+/// Чем переводить.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Service {
+    /// Модели на этом компьютере, без интернета.
+    Local,
+    MyMemory,
     Claude,
+    OpenRouter,
+    LmStudio,
     OpenAi,
+}
+
+impl Service {
+    pub const ALL: [Service; 6] = [
+        Service::Local,
+        Service::MyMemory,
+        Service::Claude,
+        Service::OpenRouter,
+        Service::LmStudio,
+        Service::OpenAi,
+    ];
+
+    /// Отвечает ли языковая модель: у неё есть адрес, промпт и обычно ключ.
+    pub fn is_ai(self) -> bool {
+        !matches!(self, Service::Local | Service::MyMemory)
+    }
+
+    /// Адрес, который подставляется сам.
+    fn home(self) -> &'static str {
+        match self {
+            Service::Local | Service::MyMemory => "",
+            Service::Claude => "https://api.anthropic.com",
+            Service::OpenRouter => "https://openrouter.ai/api/v1",
+            Service::LmStudio => "http://localhost:1234/v1",
+            Service::OpenAi => "https://api.openai.com/v1",
+        }
+    }
+
+    /// У OpenRouter адрес всегда один и тот же.
+    pub fn fixed_url(self) -> bool {
+        self == Service::OpenRouter
+    }
+}
+
+/// Кто читает текст на снимке.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reader {
+    /// Модель получает картинку.
+    #[default]
+    Model,
+    /// Модель получает текст, который распознала Windows.
+    Windows,
 }
 
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
@@ -24,10 +73,30 @@ pub enum Service {
 pub struct Endpoint {
     pub url: String,
     pub model: String,
+    pub reader: Reader,
+    /// Модели, которыми уже пользовались: последняя первой.
+    pub recent: Vec<String>,
 }
 
-const CLAUDE_URL: &str = "https://api.anthropic.com";
-const OPENAI_URL: &str = "https://api.openai.com/v1";
+impl Endpoint {
+    fn at(service: Service) -> Endpoint {
+        Endpoint {
+            url: service.home().into(),
+            ..Default::default()
+        }
+    }
+
+    /// Запоминает нынешнюю модель в списке использованных.
+    pub fn remember(&mut self) {
+        const MOST: usize = 12;
+        let now = self.model.trim().to_string();
+        if !now.is_empty() {
+            self.recent.retain(|m| *m != now);
+            self.recent.insert(0, now);
+            self.recent.truncate(MOST);
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Prompt {
@@ -67,10 +136,17 @@ impl Default for Drawing {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Каким по счёту видом файла настроек он записан. В первой версии поля не было.
+    #[serde(default)]
+    pub layout: u32,
     /// `auto` значит «как в Windows»; иначе код языка, например `de`.
     pub language: String,
     /// Где главное окно закрыли в прошлый раз.
     pub window: Option<(i32, i32)>,
+    /// Где человек оставил окно перевода: левый верхний угол, ширина и высота.
+    pub translation_window: Option<(i32, i32, i32, i32)>,
+    /// Открывать окно перевода на этом месте, а не рядом со снимком.
+    pub remember_place: bool,
     /// Во что записывать экран.
     pub record: Kind,
     /// Пределы GIF: длина записи и размер файла. Ноль снимает предел.
@@ -89,7 +165,15 @@ pub struct Config {
     pub save_dir: PathBuf,
     pub format: Format,
     pub service: Service,
+    /// Кнопка «Перевести» зажата: переводится каждый новый снимок.
+    pub translate_all: bool,
+    /// Язык перевода для сервисов без промпта; `auto` значит «как у приложения».
+    pub target: String,
+    /// Загружать модели перевода, не спрашивая.
+    pub auto_download: bool,
     pub claude: Endpoint,
+    pub openrouter: Endpoint,
+    pub lmstudio: Endpoint,
     pub openai: Endpoint,
     #[serde(default)]
     pub prompts: Vec<Prompt>,
@@ -99,12 +183,15 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            layout: LAYOUT,
             language: "auto".into(),
             record: Kind::Gif,
             // Telegram проигрывает анимации до 10 МБ прямо из памяти; длину он не ограничивает.
             gif_seconds: 60,
             gif_megabytes: 10,
             window: None,
+            translation_window: None,
+            remember_place: false,
             drawing: Drawing::default(),
             exit_on_close: true,
             tray_hint_shown: false,
@@ -115,20 +202,25 @@ impl Default for Config {
             autosave: false,
             save_dir: default_save_dir(),
             format: Format::Webp,
-            service: Service::Claude,
+            service: Service::Local,
+            translate_all: false,
+            target: "auto".into(),
+            auto_download: true,
             claude: Endpoint {
-                url: CLAUDE_URL.into(),
                 model: "claude-opus-5-6".into(),
+                ..Endpoint::at(Service::Claude)
             },
-            openai: Endpoint {
-                url: OPENAI_URL.into(),
-                model: String::new(),
-            },
+            openrouter: Endpoint::at(Service::OpenRouter),
+            lmstudio: Endpoint::at(Service::LmStudio),
+            openai: Endpoint::at(Service::OpenAi),
             prompts: default_prompts("auto"),
             prompt: 0,
         }
     }
 }
+
+/// Нынешний вид файла настроек.
+pub const LAYOUT: u32 = 1;
 
 /// Начальные промпты на языке приложения: просят переводить на этот же язык.
 fn default_prompts(language: &str) -> Vec<Prompt> {
@@ -180,11 +272,38 @@ pub enum Loaded {
 }
 
 impl Config {
-    pub fn endpoint(&self) -> &Endpoint {
-        match self.service {
-            Service::Claude => &self.claude,
-            Service::OpenAi => &self.openai,
+    /// Настройки сервиса AI; у остальных их нет.
+    pub fn endpoint(&self, s: Service) -> Option<&Endpoint> {
+        match s {
+            Service::Local | Service::MyMemory => None,
+            Service::Claude => Some(&self.claude),
+            Service::OpenRouter => Some(&self.openrouter),
+            Service::LmStudio => Some(&self.lmstudio),
+            Service::OpenAi => Some(&self.openai),
         }
+    }
+
+    pub fn endpoint_mut(&mut self, s: Service) -> Option<&mut Endpoint> {
+        match s {
+            Service::Local | Service::MyMemory => None,
+            Service::Claude => Some(&mut self.claude),
+            Service::OpenRouter => Some(&mut self.openrouter),
+            Service::LmStudio => Some(&mut self.lmstudio),
+            Service::OpenAi => Some(&mut self.openai),
+        }
+    }
+
+    /// Кто читает снимок при нынешнем сервисе. Без AI это всегда Windows.
+    pub fn reader(&self) -> Reader {
+        self.endpoint(self.service)
+            .map_or(Reader::Windows, |e| e.reader)
+    }
+
+    /// Код языка, на который переводят сервисы без промпта.
+    pub fn target(&self) -> &'static str {
+        // Незнакомый код, вписанный в файл руками, значит то же, что и `auto`.
+        let own = crate::i18n::NAMES.iter().find(|n| n.0 == self.target);
+        own.map_or_else(|| crate::i18n::texts(&self.language).code, |n| n.0)
     }
 
     /// Предел размера GIF в байтах.
@@ -212,14 +331,14 @@ impl Config {
         }
         self.prompt = self.prompt.min(self.prompts.len() - 1);
         // Адрес по умолчанию у каждого сервиса свой, иначе ключ ушёл бы не туда.
-        for (e, url) in [
-            (&mut self.claude, CLAUDE_URL),
-            (&mut self.openai, OPENAI_URL),
-        ] {
-            if e.url.trim().is_empty() {
-                e.url = url.into();
+        for s in Service::ALL {
+            if let Some(e) = self.endpoint_mut(s)
+                && (e.url.trim().is_empty() || s.fixed_url())
+            {
+                e.url = s.home().into();
             }
         }
+
         if self.save_dir.as_os_str().is_empty() {
             self.save_dir = default_save_dir();
         }
@@ -414,8 +533,43 @@ mod tests {
         let Loaded::Ok(c) = Config::load(&p) else {
             panic!("must load")
         };
-        assert_eq!(c.claude.url, CLAUDE_URL);
-        assert_eq!(c.openai.url, OPENAI_URL);
+        assert_eq!(c.claude.url, Service::Claude.home());
+        assert_eq!(c.openai.url, Service::OpenAi.home());
+        // Файл первой версии: новых полей в нём нет.
+        assert_eq!(c.layout, 0);
+        assert_eq!(c.openrouter.url, Service::OpenRouter.home());
+        assert!(c.auto_download && c.claude.reader == Reader::Model);
+    }
+
+    #[test]
+    fn used_models_are_remembered_once() {
+        let mut e = Endpoint::default();
+        for m in ["a", "b", " a ", "", "c"] {
+            e.model = m.into();
+            e.remember();
+        }
+        assert_eq!(e.recent, ["c", "a", "b"]);
+        for i in 0..30 {
+            e.model = i.to_string();
+            e.remember();
+        }
+        assert_eq!((e.recent.len(), e.recent[0].as_str()), (12, "29"));
+    }
+
+    #[test]
+    fn target_language_follows_the_app_unless_chosen() {
+        let mut c = Config {
+            language: "uk".into(),
+            ..Default::default()
+        };
+        assert_eq!(c.target(), "uk");
+        c.target = "pl".into();
+        assert_eq!(c.target(), "pl");
+        c.target = "uk-UA".into();
+        assert_eq!(c.target(), "uk");
+        assert_eq!(c.reader(), Reader::Windows);
+        c.service = Service::OpenRouter;
+        assert_eq!(c.reader(), Reader::Model);
     }
 
     #[test]

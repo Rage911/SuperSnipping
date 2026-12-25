@@ -1,8 +1,8 @@
 [package]
 name = "supersnipping"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "A light snipping tool for Windows: snips to the clipboard, AI translation, pinned area, drawing, MP4 and GIF recording"
+description = "A light snipping tool for Windows: snips to the clipboard, translation offline or with AI, pinned area, drawing, MP4 and GIF recording"
 license = "MIT"
 repository = "https://github.com/Rage911/SuperSnipping"
 publish = false
@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23"
 color_quant = "1.1"
+flate2 = "1"
+fxtranslate = { path = "third_party/fxtranslate", default-features = false, features = ["lean-embed", "gemmology"] }
 gif = { version = "0.14", default-features = false, features = ["std", "color_quant"] }
 libwebp-sys = "0.14"
 png = "0.18"
@@ -41,6 +43,7 @@ features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -67,6 +70,10 @@ features = [
 
 [build-dependencies]
 embed-resource = "3"
+
+# Без этого перевод в проверочной сборке был бы слишком медленным.
+[profile.dev.package.fxtranslate]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

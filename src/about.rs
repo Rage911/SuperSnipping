@@ -12,6 +12,8 @@ use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, w as wide};
 
 /// Адрес проекта на GitHub. Пока он пуст, ссылка в окне не показывается.
 const PAGE: &str = "https://github.com/Rage911/SuperSnipping";
+/// Страница, где автора можно угостить кофе.
+const SUPPORT: &str = "https://ko-fi.com/rage911";
 
 type Show =
     unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
@@ -48,6 +50,10 @@ pub fn show(owner: HWND) {
     if !PAGE.is_empty() {
         text.push_str(&format!("\n\n<a href=\"{PAGE}\">{}</a>", t(T::AboutPage)));
     }
+    text.push_str(&format!(
+        "\n\n<a href=\"{SUPPORT}\">{}</a>",
+        t(T::AboutSupport)
+    ));
     let (title, name, text) = (w(t(T::About)), w("SuperSnipping"), w(&text));
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,

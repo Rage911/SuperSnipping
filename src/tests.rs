@@ -187,6 +187,82 @@ fn model_list_is_read() {
     );
 }
 
+/// Отвечает по очереди заготовленными ответами и возвращает все запросы.
+fn serve_all(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/v1", l.local_addr().unwrap().port());
+    let h = std::thread::spawn(move || {
+        replies
+            .into_iter()
+            .map(|r| {
+                let (mut s, _) = l.accept().unwrap();
+                let req = read_request(&mut s);
+                let _ = s.write_all(r.as_bytes());
+                req
+            })
+            .collect()
+    });
+    (url, h)
+}
+
+#[test]
+fn check_tells_whether_the_model_sees_pictures() {
+    let says = |s: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"choices\":[{{\"message\":{{\"content\":\"{s}\"}}}}]}}"
+        )
+    };
+    let fails = |code: &str, s: &str| {
+        format!("HTTP/1.1 {code}\r\nConnection: close\r\n\r\n{{\"error\":{{\"message\":\"{s}\"}}}}")
+    };
+    let no_pictures = fails(
+        "404 Not Found",
+        "No endpoints found that support image input",
+    );
+    let picture = crate::settings::number_picture("4827").unwrap();
+    for (replies, want) in [
+        (vec![says("It is 4 827.")], Ok(true)),
+        // Сервер выбросил картинку, и модель честно призналась или угадывала.
+        (vec![says("NONE")], Ok(false)),
+        (vec![says("1234")], Ok(false)),
+        (vec![no_pictures.clone(), says("OK")], Ok(false)),
+        (
+            vec![no_pictures, fails("404 Not Found", "no such model")],
+            Err("no such model"),
+        ),
+        (vec![fails("401 Unauthorized", "bad key")], Err("bad key")),
+        (vec![fails("429 Too Many", "slow down")], Err("slow down")),
+    ] {
+        let n = replies.len();
+        let (url, server) = serve_all(replies);
+        let got = api::sees(&access(Service::OpenRouter, &url), picture.clone(), "4827");
+        match (&got, want) {
+            (Ok(a), Ok(b)) => assert_eq!(*a, b),
+            (Err(a), Err(b)) => assert!(a.contains(b), "{a}"),
+            _ => panic!("{got:?} instead of {want:?}"),
+        }
+        let asked = server.join().unwrap();
+        assert!(asked[0].contains("data:image/png;base64,"));
+        assert!(n == 1 || !asked[1].contains("image_url"));
+    }
+}
+
+#[test]
+fn number_in_the_check_picture_is_readable() {
+    let png = crate::settings::number_picture("4827").unwrap();
+    let mut r = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut px = vec![0; r.output_buffer_size().unwrap()];
+    let info = r.next_frame(&mut px).unwrap();
+    let step = px.len() / (info.width * info.height) as usize;
+    let bgra = px.chunks_exact(step).flat_map(|p| [p[0], p[0], p[0], 255]);
+    let shot = crate::shot::Shot::new(info.width as i32, info.height as i32, bgra.collect());
+    if let Some(text) = crate::ocr::recognize(&shot, None).unwrap() {
+        assert!(text.replace(' ', "").contains("4827"), "{text}");
+    }
+}
+
 fn text_picture(lines: &[&str]) -> crate::shot::Shot {
     let mut c = Canvas::new(520, 40 * lines.len() as i32 + 30).unwrap();
     let all = rect(0, 0, c.w, c.h);
@@ -510,4 +586,117 @@ fn speed_of_a_big_movie() {
     let scene = crate::animate::Scene::steady(vec![m]);
     export(&clip, &scene, None, &temp("big-out.tmp"), &go, &|_| {}).unwrap();
     println!("export {:?}", start.elapsed());
+}
+
+/// Весь путь перевода без интернета: снимок, распознавание, загрузка модели, перевод. Нужны
+/// настоящие модели: `SUPERSNIPPING_TEST_MIRROR` указывает папку с файлами из `res/models.txt`.
+#[test]
+fn picture_is_translated_offline() {
+    use crate::api::Offer;
+    use crate::config::Config;
+    use crate::translate::{Order, Task, run};
+    let Ok(mirror) = std::env::var("SUPERSNIPPING_TEST_MIRROR") else {
+        return;
+    };
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let req = read_request(&mut s);
+            let name = req.split(' ').nth(1).unwrap().trim_start_matches('/');
+            let d = std::fs::read(std::path::Path::new(&mirror).join(name)).unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                d.len()
+            );
+            let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&d));
+        }
+    });
+    // Остальные тесты эту переменную не читают.
+    unsafe { std::env::set_var("SUPERSNIPPING_MODELS", &url) };
+    crate::local::remove_all().unwrap();
+    let picture = |lines: &[&str]| Arc::new(text_picture(lines));
+    let go = |task, auto_download, approved| {
+        let o = Order {
+            cfg: Config {
+                language: "ru".into(),
+                auto_download,
+                ..Default::default()
+            },
+            task,
+            tag: None,
+            approved,
+            gone: Arc::default(),
+        };
+        let mut got = vec![];
+        run(&o, &AtomicBool::new(false), &mut |e| got.push(e));
+        got
+    };
+    let text = |ev: &[Event]| -> String {
+        let t = ev.iter().filter_map(|e| match e {
+            Event::Text(s) => Some(s.as_str()),
+            _ => None,
+        });
+        t.collect()
+    };
+    let first = ["Settings", "Your order has been shipped"];
+    // Без разрешения ничего не загружается.
+    let ev = go(Task::Snip(picture(&first)), false, false);
+    assert!(ev.contains(&Event::Offer(Offer::Download)), "{ev:?}");
+    assert!(crate::local::installed().0.is_empty());
+    let ev = go(Task::Snip(picture(&first)), false, true);
+    assert_eq!(ev.last(), Some(&Event::Done(false)), "{ev:?}");
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::Status(s) if s.contains("100 %")))
+    );
+    let got = text(&ev);
+    assert!(
+        got.starts_with("Настройки\n") && got.contains("заказ"),
+        "{got}"
+    );
+    assert_eq!(crate::local::installed().0, [("en", "ru")]);
+    // Второй раз модель уже на месте, а в закреплённой области переводится только новое.
+    let second = [
+        "Settings",
+        "Your order has been shipped",
+        "The disk is full",
+    ];
+    let start = Instant::now();
+    let ev = go(
+        Task::Area(Some(picture(&first)), picture(&second), vec![]),
+        true,
+        false,
+    );
+    let got = text(&ev);
+    assert!(got.contains("иск") && !got.contains("Настройки"), "{got}");
+    println!("two snips read and translated in {:?}", start.elapsed());
+    let ev = go(
+        Task::Area(Some(picture(&second)), picture(&second), vec![]),
+        true,
+        false,
+    );
+    assert_eq!(ev.last(), Some(&Event::Done(false)));
+    assert_eq!(text(&ev), "");
+    // Сменились только часы: это не новое сообщение и не ошибка.
+    let (old, new) = (picture(&["12:45"]), picture(&["12:46"]));
+    let ev = go(Task::Area(Some(old), new.clone(), vec![]), true, false);
+    assert_eq!(
+        (ev.last(), text(&ev).as_str()),
+        (Some(&Event::Done(false)), "")
+    );
+    let ev = go(Task::Snip(new), true, false);
+    assert_eq!(ev.last(), Some(&Event::Done(false)));
+    assert!(text(&ev).contains("46"), "{ev:?}");
+    // Русский текст переводить на русский не нужно.
+    if crate::ocr::languages()
+        .iter()
+        .any(|l| l.0.starts_with("ru"))
+    {
+        let ev = go(Task::Snip(picture(&["Привет, это проверка"])), true, false);
+        assert_eq!(ev.last(), Some(&Event::Same), "{ev:?}");
+    }
+    crate::local::remove_all().unwrap();
+    assert!(crate::local::installed().0.is_empty());
 }

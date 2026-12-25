@@ -173,6 +173,24 @@ pub fn destroy(hwnd: HWND) {
     }
 }
 
+/// Отправляет сообщение всем окнам программы.
+pub fn tell_all(msg: u32) {
+    let all: Vec<isize> = HANDLERS.with(|m| m.borrow().keys().copied().collect());
+    for h in all {
+        crate::util::post(h, msg, 0, 0);
+    }
+}
+
+/// Где лежат остальные видимые окна программы.
+pub fn places(except: HWND) -> Vec<RECT> {
+    let all: Vec<isize> = HANDLERS.with(|m| m.borrow().keys().copied().collect());
+    all.into_iter()
+        .map(|h| HWND(h as *mut _))
+        .filter(|h| *h != except && unsafe { IsWindowVisible(*h) }.as_bool())
+        .map(window_rect)
+        .collect()
+}
+
 pub fn repaint(hwnd: HWND) {
     if !hwnd.is_invalid() {
         unsafe {

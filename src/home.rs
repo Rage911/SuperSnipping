@@ -1411,10 +1411,18 @@ impl Home {
             top.push(settings);
         } else {
             let key = |k: T, keys: &str| format!("{} ({keys})", t(k));
-            top.push(Btn::new(TRANSLATE, Face::Icon('\u{f2b7}'), t(T::Translate), "").gap());
             top.push(Btn::new(TEXT, Face::Icon('\u{e8d2}'), t(T::CopyText), ""));
             top.push(icon(COPY, '\u{e8c8}', &key(T::Copy, "Ctrl+C")).gap());
             let movie = self.is_movie();
+            // Со снимками кнопка зажимается, а из записи переводится один кадр.
+            let (tip, on) = if movie {
+                ("", false)
+            } else {
+                (t(T::TranslateTip), app::cfg().translate_all)
+            };
+            let face = Face::Icon('\u{f2b7}');
+            let translate = Btn::new(TRANSLATE, face, t(T::Translate), tip);
+            top.insert(1, translate.on(on).gap());
             let gif = self.gif.borrow().clone();
             let save = if movie {
                 key(T::SaveClip, "Ctrl+S")
@@ -1500,6 +1508,14 @@ impl Home {
             SNIP_TRANSLATE => app::begin(Mode::Translate),
             SNIP_PIN => app::begin(Mode::Pin),
             SETTINGS => app::open_settings(),
+            TRANSLATE if !self.is_movie() => {
+                let on = !app::cfg().translate_all;
+                app::update_cfg(|c| c.translate_all = on);
+                self.buttons();
+                if on && let Some(s) = self.picture() {
+                    app::translate_next(win::window_rect(self.hwnd.get()), s);
+                }
+            }
             TRANSLATE | TEXT => {
                 if let Some(s) = self.picture() {
                     let at = win::window_rect(self.hwnd.get());

@@ -1,14 +1,16 @@
 //! Окно с текстом: перевод снимка, распознанный текст или закреплённая область.
 
-use crate::api::{self, Access, Event, NOTHING_NEW, Part};
+use crate::api::{Access, Event, NOTHING_NEW, Offer};
 use crate::app::{self, Note};
 use crate::capture::grab_shot;
+use crate::config::{Reader, Service};
 use crate::draw::{Canvas, Fonts, Theme, colorref};
 use crate::frame::Frame;
 use crate::i18n::{T, t, tf};
 use crate::record::{Finished, Kind, Recorder};
 use crate::shot::Shot;
 use crate::strip::{Btn, Face, HEIGHT, Strip, popup};
+use crate::translate::{self, Order, Task};
 use crate::util::*;
 use crate::win::{self, Handler, Spec};
 use std::cell::{Cell, RefCell};
@@ -27,7 +29,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w as wide};
 
-const PROMPT: u16 = 1;
+/// Меню способа перевода: промпт или язык, а ниже сервисы.
+const WAY: u16 = 1;
 const RETRY: u16 = 2;
 const COPY: u16 = 3;
 const TOP: u16 = 4;
@@ -39,12 +42,14 @@ const VIA_AI: u16 = 9;
 const UNPIN: u16 = 10;
 const RECORD_FORMAT: u16 = 12;
 const SETTINGS: u16 = 11;
+// Кнопки, которые появляются, когда нынешний способ не сработал.
+const DOWNLOAD: u16 = 13;
+const USE_LOCAL: u16 = 14;
+const USE_MYMEMORY: u16 = 15;
+const ADD_LANGUAGE: u16 = 16;
 
 const TICK: usize = 1;
 const STATUS: i32 = 26;
-/// Больше этого модели всё равно уменьшают картинку сами.
-const API_SIDE: i32 = 2576;
-const API_BYTES: usize = 7_000_000;
 const QUEUE_MAX: usize = 10;
 /// Сколько прошлых ответов показывать модели ради единых имён и терминов.
 const HISTORY: usize = 3;
@@ -52,11 +57,6 @@ const HISTORY: usize = 3;
 enum Msg {
     Ai(Event),
     Ocr(std::result::Result<Option<String>, String>),
-}
-
-enum Source {
-    Text(&'static str),
-    Image(Arc<Shot>),
 }
 
 /// Снимок и сколько раз его уже не удалось перевести.
@@ -69,6 +69,8 @@ struct Chat {
     done: RefCell<Option<Arc<Shot>>>,
     running: RefCell<Option<Waiting>>,
     last_hash: Cell<u64>,
+    /// Снимок, язык которого не определился: его переведут, когда выберут язык или сервис.
+    puzzled: RefCell<Option<Waiting>>,
     history: RefCell<VecDeque<String>>,
     recorder: RefCell<Option<Recorder>>,
 
@@ -77,7 +79,8 @@ struct Chat {
 }
 
 enum View {
-    Translate(Arc<Shot>),
+    /// Снимок меняется, когда окно показывает переводы всех новых снимков подряд.
+    Translate(RefCell<Arc<Shot>>),
     Text(Arc<Shot>),
     Chat(Chat),
 }
@@ -106,18 +109,80 @@ pub struct Panel {
     status_until: Cell<Option<Instant>>,
     busy: Cell<bool>,
     on_top: Cell<bool>,
+    /// Окно двигали или растягивали руками.
+    moved: Cell<bool>,
     ocr_tag: RefCell<Option<String>>,
+    /// Что предложить вместо способа, который не сработал.
+    offer: Cell<Option<Offer>>,
+    /// Человек разрешил загрузить модель для следующего перевода.
+    approved: Cell<bool>,
+    /// Нынешний перевод начат с таким разрешением.
+    granted: Cell<bool>,
+    /// Окно закрыто.
+    gone: Arc<AtomicBool>,
+    /// Каким окно открылось: если его не трогали, запоминать нечего.
+    opened: Cell<RECT>,
 }
 
 impl Panel {
     pub fn translate(at: &RECT, shot: Shot) -> Result<Rc<Panel>> {
-        let p = Panel::open(at, View::Translate(Arc::new(shot)), T::TranslateTitle)?;
+        let view = View::Translate(RefCell::new(Arc::new(shot)));
+        let p = Panel::open(at, view, T::TranslateTitle, true)?;
         p.run_translate();
         Ok(p)
     }
 
+    /// Окно для переводов подряд. Фокус не отбирает: человек продолжает делать снимки.
+    pub fn follow(at: &RECT, shot: Shot) -> Result<Rc<Panel>> {
+        let view = View::Translate(RefCell::new(Arc::new(shot)));
+        let p = Panel::open(at, view, T::TranslateTitle, false)?;
+        p.run_translate();
+        Ok(p)
+    }
+
+    /// Переводит в этом же окне следующий снимок. Пока окно не двигали руками, оно держится
+    /// рядом с `at`.
+    pub fn next(&self, at: &RECT, shot: Shot) {
+        let View::Translate(now) = &self.view else {
+            return;
+        };
+        now.replace(Arc::new(shot));
+        // Модель уже разрешили загрузить: из-за нового снимка второй раз не спрашиваем.
+        if self.busy.get() && self.granted.get() {
+            self.approved.set(true);
+        }
+        let hwnd = self.hwnd.get();
+        unsafe {
+            // Развёрнутое окно этот вызов вернул бы к обычному размеру.
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            let own = self.moved.get() || app::cfg().remember_place;
+            if !own && !IsZoomed(hwnd).as_bool() {
+                // На мониторе с другим масштабом окно сразу меняет размер, и место ищем снова.
+                for _ in 0..2 {
+                    let dpi = self.dpi.get();
+                    let w = px(460, dpi).max(self.min_w.get());
+                    let r = place_beside(at, w, px(380, dpi), px(10, dpi));
+                    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                    let _ = SetWindowPos(hwnd, None, r.left, r.top, rw(&r), rh(&r), flags);
+                    if self.dpi.get() == dpi {
+                        break;
+                    }
+                }
+            }
+            // Иначе окно могло бы остаться под другими.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            if !self.on_top.get() {
+                let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+        self.run_translate();
+    }
+
     pub fn text(at: &RECT, shot: Shot) -> Result<Rc<Panel>> {
-        let p = Panel::open(at, View::Text(Arc::new(shot)), T::TextTitle)?;
+        let p = Panel::open(at, View::Text(Arc::new(shot)), T::TextTitle, true)?;
         p.run_ocr();
         Ok(p)
     }
@@ -131,12 +196,13 @@ impl Panel {
             done: RefCell::default(),
             running: RefCell::default(),
             last_hash: Cell::new(0),
+            puzzled: RefCell::default(),
             history: RefCell::default(),
             recorder: RefCell::default(),
 
             used: RefCell::default(),
         };
-        let res = Panel::open(&inflate(area, 6), View::Chat(chat), T::AreaTitle);
+        let res = Panel::open(&inflate(area, 6), View::Chat(chat), T::AreaTitle, false);
         match &res {
             Ok(p) => p.set_status(t(T::AreaReady), false),
             Err(_) => win::destroy(frame.hwnd.get()),
@@ -144,14 +210,22 @@ impl Panel {
         res
     }
 
-    fn open(at: &RECT, view: View, title: T) -> Result<Rc<Panel>> {
-        let p = Panel::open_window(at, view, title)?;
+    /// `active`: окно забирает фокус.
+    fn open(at: &RECT, view: View, title: T, active: bool) -> Result<Rc<Panel>> {
+        let p = Panel::open_window(at, view, title, active)?;
         app::panel_opened();
         Ok(p)
     }
 
-    fn open_window(at: &RECT, view: View, title: T) -> Result<Rc<Panel>> {
-        let dpi = dpi_at(at);
+    fn open_window(at: &RECT, view: View, title: T, active: bool) -> Result<Rc<Panel>> {
+        // Окно перевода может открываться там, где его оставили.
+        let cfg = app::cfg();
+        let kept = matches!(view, View::Translate(_))
+            .then_some(cfg.translation_window)
+            .flatten()
+            .filter(|_| cfg.remember_place)
+            .map(fit_place);
+        let dpi = dpi_at(kept.as_ref().unwrap_or(at));
         let theme = Theme::system();
         let (tx, rx) = channel();
         let p = Rc::new_cyclic(|me| Panel {
@@ -175,7 +249,13 @@ impl Panel {
             status_until: Cell::new(None),
             busy: Cell::new(false),
             on_top: Cell::new(true),
+            moved: Cell::new(false),
             ocr_tag: RefCell::new(None),
+            offer: Cell::new(None),
+            approved: Cell::new(false),
+            granted: Cell::new(false),
+            gone: Arc::default(),
+            opened: Cell::new(RECT::default()),
         });
         let (w, h) = (px(460, dpi), px(380, dpi));
         let hwnd = win::create(
@@ -183,7 +263,7 @@ impl Panel {
                 title: t(title),
                 style: WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 ex: WS_EX_TOPMOST,
-                rect: place_beside(at, w, h, px(10, dpi)),
+                rect: kept.unwrap_or_else(|| place_beside(at, w, h, px(10, dpi))),
                 owner: None,
                 dialog: false,
             },
@@ -194,20 +274,24 @@ impl Panel {
         p.create_edit(hwnd)?;
         p.buttons();
         // Под кнопки окно могло стать шире, чем задумано: тогда ищем ему место заново.
-        let r = place_beside(at, w.max(p.min_w.get()), h, px(10, dpi));
+        let r = match kept {
+            Some(k) => free_place(k, hwnd, px(28, dpi)),
+            None => place_beside(at, w.max(p.min_w.get()), h, px(10, dpi)),
+        };
         unsafe {
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
             let _ = SetWindowPos(hwnd, None, r.left, r.top, rw(&r), rh(&r), flags);
         }
         p.layout();
+        p.opened.set(win::window_rect(hwnd));
         p.hide_from_capture();
         unsafe {
             // Закреплённая область не должна отбирать фокус у чата.
-            if p.chat_state().is_some() {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            } else {
+            if active {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
         Ok(p)
@@ -341,49 +425,46 @@ impl Panel {
 
     // ---- Работа с AI и распознаванием ----
 
-    fn spawn_ai(&self, system: String, parts: Vec<Source>) {
+    fn spawn(&self, task: Task) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel.replace(cancel.clone()).store(true, Relaxed);
         let job = self.job.get() + 1;
         self.job.set(job);
         self.busy.set(true);
-        let access = Access::from(&app::cfg());
+        let order = Order {
+            cfg: (*app::cfg()).clone(),
+            task,
+            tag: self.ocr_tag.borrow().clone(),
+            approved: self.approved.take(),
+            gone: self.gone.clone(),
+        };
+        self.granted.set(order.approved);
         let (tx, hwnd) = (self.tx.clone(), self.hwnd.get().0 as isize);
         std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut emit = |e| {
+            translate::run(&order, &cancel, &mut |e| {
                 if tx.send((job, Msg::Ai(e))).is_ok() {
                     post(hwnd, WM_EVENTS, 0, 0);
                 }
-            };
-            for p in parts {
-                match p {
-                    Source::Text(s) => out.push(Part::Text(s.into())),
-                    Source::Image(s) => match prepare(&s) {
-                        Ok(d) => out.push(Part::Png(d)),
-                        Err(e) => return emit(Event::Fail(e, false)),
-                    },
-                }
-            }
-            api::ask(&access, &system, &out, &cancel, &mut emit);
+            });
         });
     }
 
     fn begin_reply(&self) {
         self.reply_at.set(self.text.borrow().len());
         *self.held.borrow_mut() = None;
+        self.offer.set(None);
         self.set_status(t(T::Translating), false);
-        self.buttons();
     }
 
     fn run_translate(&self) {
         let View::Translate(shot) = &self.view else {
             return;
         };
+        let shot = shot.borrow().clone();
         self.set_text("");
         self.begin_reply();
-        let system = api::translate_system(&app::cfg().prompt().text);
-        self.spawn_ai(system, vec![Source::Image(shot.clone())]);
+        self.spawn(Task::Snip(shot));
+        self.buttons();
     }
 
     fn run_ocr(&self) {
@@ -391,6 +472,7 @@ impl Panel {
             return;
         };
         self.cancel.borrow().store(true, Relaxed);
+        self.offer.set(None);
         self.set_text("");
         self.set_status(t(T::Recognizing), false);
         let job = self.job.get() + 1;
@@ -414,7 +496,8 @@ impl Panel {
         self.set_text("");
         self.begin_reply();
         self.set_status(t(T::Recognizing), false);
-        self.spawn_ai(api::text_system(), vec![Source::Image(shot.clone())]);
+        self.spawn(Task::Text(shot.clone()));
+        self.buttons();
     }
 
     /// Снимает закреплённую область и отправляет её на перевод.
@@ -429,8 +512,12 @@ impl Panel {
         };
         let hash = shot.hash();
         // С другим промптом или моделью ту же картинку нужно перевести заново.
-        let changed = *c.used.borrow() != recipe();
+        let changed = *c.used.borrow() != self.recipe();
         let same = c.last_hash.replace(hash) == hash && !changed;
+        // Способ перевода сменили в параметрах: снимок, с которым не справился прежний, первый.
+        if changed && let Some(p) = c.puzzled.borrow_mut().take() {
+            c.queue.borrow_mut().push_front(p);
+        }
         let waiting = {
             let mut q = c.queue.borrow_mut();
             let queued = q.back().is_some_and(|(s, _)| s.hash() == hash);
@@ -460,33 +547,57 @@ impl Panel {
         let Some(c) = self.chat_state() else { return };
         let shot = next.0.clone();
         *c.running.borrow_mut() = Some(next);
+        *c.puzzled.borrow_mut() = None;
         // Прежние ответы даны по другому промпту или другой моделью: начинаем с чистого листа.
-        let now = recipe();
+        let now = self.recipe();
         if *c.used.borrow() != now {
             *c.used.borrow_mut() = now;
             *c.done.borrow_mut() = None;
             c.history.borrow_mut().clear();
         }
         self.begin_reply();
-        let cfg = app::cfg();
-        let user = &cfg.prompt().text;
-        let done = c.done.borrow().clone();
-        match done {
-            None => self.spawn_ai(api::translate_system(user), vec![Source::Image(shot)]),
-            Some(prev) => {
-                *self.held.borrow_mut() = Some(String::new());
-                let earlier: Vec<String> = c.history.borrow().iter().cloned().collect();
-                self.spawn_ai(
-                    api::chat_system(user, &earlier),
-                    vec![
-                        Source::Text("Previous:"),
-                        Source::Image(prev),
-                        Source::Text("Current:"),
-                        Source::Image(shot),
-                    ],
-                );
+        let before = c.done.borrow().clone();
+        // Меткой «ничего нового» отвечают только модели AI.
+        if before.is_some() && app::cfg().service.is_ai() {
+            *self.held.borrow_mut() = Some(String::new());
+        }
+        let earlier = c.history.borrow().iter().cloned().collect();
+        self.spawn(Task::Area(before, shot, earlier));
+        self.buttons();
+    }
+
+    /// Повторяет перевод другим способом.
+    fn again(&self) {
+        match &self.view {
+            View::Translate(_) => self.run_translate(),
+            View::Text(_) => self.buttons(),
+            View::Chat(c) => {
+                // Идёт перевод: очередь дождётся его конца.
+                if self.busy.get() {
+                    return self.buttons();
+                }
+                let next = c.puzzled.borrow_mut().take();
+                let next = next.or_else(|| c.queue.borrow_mut().pop_front());
+                match next {
+                    Some(s) => self.run_chat(s),
+                    None => self.buttons(),
+                }
             }
         }
+    }
+
+    /// То, от чего зависит перевод, кроме самой картинки.
+    fn recipe(&self) -> Vec<String> {
+        let cfg = app::cfg();
+        let mut v = vec![
+            format!("{:?} {:?}", cfg.service, cfg.reader()),
+            self.ocr_tag.borrow().clone().unwrap_or_default(),
+        ];
+        match cfg.endpoint(cfg.service) {
+            Some(e) => v.extend([cfg.prompt().text.clone(), e.url.clone(), e.model.clone()]),
+            None => v.push(cfg.target().into()),
+        }
+        v
     }
 
     // ---- События из фоновых потоков ----
@@ -497,6 +608,8 @@ impl Panel {
             match msg {
                 _ if job != self.job.get() => {}
                 Msg::Ai(Event::Text(s)) => text.push_str(&s),
+                Msg::Ai(Event::Status(s)) => self.set_status(&s, false),
+                Msg::Ai(Event::Offer(o)) => self.offer.set(Some(o)),
                 Msg::Ai(e) => {
                     self.reply_text(&std::mem::take(&mut text));
                     self.reply_end(e);
@@ -536,12 +649,17 @@ impl Panel {
     fn reply_end(&self, e: Event) {
         let mut again = false;
         let failed = match e {
-            Event::Text(_) => return,
+            Event::Text(_) | Event::Status(_) | Event::Offer(_) => return,
             Event::Discard => return self.drop_reply(),
             Event::Fail(s, retry) => {
                 again = retry;
-                self.set_status(&s, true);
+                // Вопрос о загрузке это ещё не ошибка.
+                self.set_status(&s, self.offer.get() != Some(Offer::Download));
                 true
+            }
+            Event::Same => {
+                self.set_status(t(T::SameLanguage), false);
+                false
             }
             Event::Done(cut) => {
                 let empty = self.text.borrow().len() == self.reply_at.get();
@@ -564,6 +682,9 @@ impl Panel {
             if failed {
                 // Снимки не теряем: чат уже прокрутился, и снять его заново нельзя.
                 // Следующее нажатие начнёт с них.
+                if self.offer.get() == Some(Offer::Unknown) {
+                    *c.puzzled.borrow_mut() = shot.clone();
+                }
                 let n = {
                     let mut q = c.queue.borrow_mut();
                     match shot.filter(|_| again) {
@@ -575,12 +696,9 @@ impl Panel {
                     q.len()
                 };
                 if n > 0 {
-                    let s = format!(
-                        "{}\n{}",
-                        tf(T::Queued, &n.to_string()),
-                        self.status.borrow().0
-                    );
-                    self.set_status(&s, true);
+                    let (s, bad) = self.status.borrow().clone();
+                    let s = format!("{}\n{s}", tf(T::Queued, &n.to_string()));
+                    self.set_status(&s, bad);
                 }
                 // Начатый и оборванный ответ при повторе придёт целиком.
                 if again {
@@ -615,7 +733,10 @@ impl Panel {
                 self.set_text(&s);
                 self.copy_all();
             }
-            Ok(None) => self.set_status(t(T::ErrNoOcr), true),
+            Ok(None) => {
+                self.offer.set(Some(Offer::Language));
+                self.set_status(t(T::ErrNoOcr), true);
+            }
             Err(e) => self.set_status(&format!("{}\n{e}", t(T::ErrOcr)), true),
         }
         self.buttons();
@@ -743,16 +864,53 @@ impl Panel {
             }
             v
         };
-        let prompt = Btn::new(
-            PROMPT,
-            Face::None,
-            &short(&cfg.prompt().name),
-            &cfg.prompt().text,
-        );
+        let way = if cfg.service.is_ai() {
+            Btn::new(
+                WAY,
+                Face::None,
+                &short(&cfg.prompt().name),
+                &cfg.prompt().text,
+            )
+        } else {
+            let tip = format!("{}: {}", t(T::ServiceLabel), translate::title(cfg.service));
+            Btn::new(WAY, Face::None, translate::name(cfg.target()), &tip)
+        };
+        let mut ways = vec![way.menu()];
+        // Язык текста важен, только когда его читает Windows.
+        let tag = self.ocr_tag.borrow().clone();
+        if cfg.reader() == Reader::Windows {
+            let name = tag.as_deref().unwrap_or("");
+            ways.push(Btn::new(LANGUAGE, Face::Icon('\u{e8d2}'), name, t(T::TextLanguage)).menu());
+        }
+        let add = Btn::new(ADD_LANGUAGE, Face::Icon('\u{e774}'), t(T::AddLanguage), "");
+        match self.offer.get() {
+            Some(Offer::Download) => {
+                let load = Face::Icon('\u{e896}');
+                ways.insert(0, Btn::new(DOWNLOAD, load, t(T::Download), "").primary());
+            }
+            Some(Offer::Service) => {
+                ways.clear();
+                if cfg.service != Service::Local {
+                    let b = Btn::new(USE_LOCAL, Face::None, t(T::ServiceLocal), t(T::LocalNote));
+                    ways.push(b);
+                }
+                if cfg.service != Service::MyMemory {
+                    let name = translate::title(Service::MyMemory);
+                    ways.push(Btn::new(USE_MYMEMORY, Face::None, name, t(T::MyMemoryNote)));
+                }
+                ways.push(Btn::new(SETTINGS, Face::None, t(T::SetUpAi), ""));
+                ways[0] = ways[0].clone().primary();
+            }
+            Some(Offer::Language) => ways.insert(0, add.clone()),
+            Some(Offer::Unknown) => {
+                ways.push(Btn::new(SETTINGS, Face::None, t(T::SetUpAi), ""));
+            }
+            None => {}
+        }
         let mut b = Vec::new();
         match &self.view {
             View::Translate(_) => {
-                b.push(prompt.menu());
+                b.extend(ways);
                 b.push(icon(RETRY, '\u{e72c}', T::Retry).enabled(!busy));
                 b.push(icon(COPY, '\u{e8c8}', T::Copy).enabled(has_text));
                 b.push(
@@ -763,10 +921,17 @@ impl Panel {
                 b.push(icon(SETTINGS, '\u{e713}', T::Settings));
             }
             View::Text(_) => {
-                let tag = self.ocr_tag.borrow();
+                // Прочитать снимок может только модель, которая получает картинку.
+                let sees = cfg.service.is_ai() && cfg.reader() == Reader::Model;
+                if self.offer.get() == Some(Offer::Language) {
+                    b.push(add);
+                }
                 let name = tag.as_deref().unwrap_or(t(T::Automatically));
                 b.push(Btn::new(LANGUAGE, Face::Icon('\u{e8d2}'), name, t(T::TextLanguage)).menu());
-                b.push(Btn::new(VIA_AI, Face::Icon('\u{e99a}'), t(T::ViaAi), "").enabled(!busy));
+                b.push(
+                    Btn::new(VIA_AI, Face::Icon('\u{e99a}'), t(T::ViaAi), "")
+                        .enabled(!busy && sees),
+                );
                 b.push(icon(COPY, '\u{e8c8}', T::Copy).enabled(has_text));
                 b.push(
                     icon(TOP, '\u{e718}', T::KeepOnTop)
@@ -789,7 +954,8 @@ impl Panel {
                     b.push(Btn::new(RECORD, Face::Icon('\u{e714}'), &name, t(T::Record)).gap());
                     b.push(Btn::new(RECORD_FORMAT, Face::None, "", t(T::RecordFormat)).menu());
                 }
-                b.push(prompt.menu().gap());
+                ways[0] = ways[0].clone().gap();
+                b.extend(ways);
                 b.push(icon(COPY, '\u{e8c8}', T::CopyText).enabled(has_text).gap());
                 b.push(icon(SETTINGS, '\u{e713}', T::Settings));
             }
@@ -857,11 +1023,25 @@ impl Panel {
         }
     }
 
+    /// Окно передвинули или растянули руками: запоминаем, где оно теперь.
+    fn keep_place(&self) {
+        self.moved.set(true);
+        let hwnd = self.hwnd.get();
+        let whole = unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+        if matches!(self.view, View::Translate(_)) && !whole {
+            let r = win::window_rect(hwnd);
+            let now = Some((r.left, r.top, rw(&r), rh(&r)));
+            if app::cfg().translation_window != now {
+                app::update_cfg(|c| c.translation_window = now);
+            }
+        }
+    }
+
     /// Если окно перекрывает закреплённую область, прячем его от снимков.
     pub fn hide_from_capture(&self) {
-        let Some(c) = self.chat_state() else { return };
         let hwnd = self.hwnd.get();
-        let over = intersect(&win::window_rect(hwnd), &c.frame.area()).is_some();
+        let area = self.area().or_else(app::pinned_area);
+        let over = area.is_some_and(|a| intersect(&win::window_rect(hwnd), &a).is_some());
         unsafe {
             let _ = SetWindowDisplayAffinity(
                 hwnd,
@@ -874,6 +1054,11 @@ impl Panel {
         }
     }
 
+    /// Закреплённая область этого окна.
+    pub fn area(&self) -> Option<RECT> {
+        self.chat_state().map(|c| c.frame.area())
+    }
+
     pub fn raise(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd.get(), SW_SHOWNOACTIVATE);
@@ -883,26 +1068,49 @@ impl Panel {
         }
     }
 
-    pub fn refresh_buttons(&self) {
-        self.buttons();
+    /// Меню способа перевода. Номера: промпты с 1, языки со 100, сервисы с 200.
+    fn choose_way(&self) {
+        let cfg = app::cfg();
+        let mut items: Vec<(usize, String, bool)> = Vec::new();
+        if cfg.service.is_ai() {
+            for (i, p) in cfg.prompts.iter().enumerate() {
+                items.push((i + 1, p.name.clone(), i == cfg.prompt));
+            }
+        } else {
+            for (i, (code, name)) in crate::i18n::NAMES.iter().enumerate() {
+                items.push((100 + i, name.to_string(), *code == cfg.target()));
+            }
+        }
+        items.push((0, String::new(), false));
+        for (i, s) in Service::ALL.into_iter().enumerate() {
+            let mut name = translate::title(s).to_string();
+            if s.is_ai() {
+                // Сервисы, которые не настроены, только мешали бы.
+                match Access::from(&cfg, s).filter(|a| a.ready()) {
+                    Some(a) => name = format!("{name}: {}", a.model),
+                    None if s != cfg.service => continue,
+                    None => {}
+                }
+            }
+            items.push((200 + i, name, s == cfg.service));
+        }
+        items.push((300, format!("{}…", t(T::SetUpAi)), false));
+        let at = self.strip.below(self.hwnd.get(), WAY);
+        match popup(self.hwnd.get(), at, &items) {
+            0 => return,
+            300 => return app::open_settings(),
+            n if n >= 200 => return self.use_service(Service::ALL[n - 200]),
+            n if n >= 100 => {
+                app::choose(|c| c.target = crate::i18n::NAMES[n - 100].0.into());
+            }
+            n => app::choose(|c| c.prompt = (n - 1).min(c.prompts.len() - 1)),
+        }
+        self.again();
     }
 
-    fn choose_prompt(&self) {
-        let cfg = app::cfg();
-        let items: Vec<_> = cfg
-            .prompts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i + 1, p.name.clone(), i == cfg.prompt))
-            .collect();
-        let at = self.strip.below(self.hwnd.get(), PROMPT);
-        let n = popup(self.hwnd.get(), at, &items);
-        if n == 0 {
-            return;
-        }
-        app::update_cfg(|c| c.prompt = (n - 1).min(c.prompts.len() - 1));
-        self.buttons();
-        self.run_translate();
+    fn use_service(&self, s: Service) {
+        app::choose(|c| c.service = s);
+        self.again();
     }
 
     fn choose_language(&self) {
@@ -915,18 +1123,34 @@ impl Panel {
         for (i, (code, name)) in list.iter().enumerate() {
             items.push((i + 2, name.clone(), tag.as_deref() == Some(code)));
         }
+        items.push((0, String::new(), false));
+        items.push((list.len() + 2, format!("{}…", t(T::AddLanguage)), false));
         let at = self.strip.below(self.hwnd.get(), LANGUAGE);
         let n = popup(self.hwnd.get(), at, &items);
         if n == 0 {
             return;
         }
+        if n == list.len() + 2 {
+            return app::add_language();
+        }
         *self.ocr_tag.borrow_mut() = (n >= 2).then(|| list[n - 2].0.clone());
-        self.run_ocr();
+        if matches!(self.view, View::Text(_)) {
+            self.run_ocr();
+        } else {
+            self.again();
+        }
     }
 
     fn click(&self, id: u16) {
         match id {
-            PROMPT => self.choose_prompt(),
+            WAY => self.choose_way(),
+            DOWNLOAD => {
+                self.approved.set(true);
+                self.again();
+            }
+            USE_LOCAL => self.use_service(Service::Local),
+            USE_MYMEMORY => self.use_service(Service::MyMemory),
+            ADD_LANGUAGE => app::add_language(),
             RETRY => self.run_translate(),
             COPY => self.copy(),
             TOP => {
@@ -973,41 +1197,41 @@ impl Panel {
     }
 }
 
-/// То, от чего зависит перевод, кроме самой картинки.
-fn recipe() -> Vec<String> {
-    let cfg = app::cfg();
-    let e = cfg.endpoint();
-    vec![cfg.prompt().text.clone(), e.url.clone(), e.model.clone()]
-}
-
-/// Готовит снимок для модели: слишком большой уменьшает, совсем мелкий увеличивает.
-fn prepare(s: &Shot) -> std::result::Result<Vec<u8>, String> {
-    if s.w.min(s.h) < 200 && s.w.max(s.h) <= API_SIDE / 2 {
-        return s.double().png();
-    }
-    // Фотография почти не сжимается, а сервис принимает картинки до 10 МБ в base64.
-    let mut side = API_SIDE;
-    loop {
-        let png = s.fit(side).png()?;
-        if png.len() <= API_BYTES || side < 1000 {
-            return Ok(png);
+/// Сдвигает место окна, если на нём уже лежит другое окно программы: иначе новый перевод
+/// закрыл бы прежний.
+fn free_place(mut r: RECT, own: HWND, step: i32) -> RECT {
+    let taken = win::places(own);
+    for _ in 0..8 {
+        if !taken.iter().any(|t| (t.left, t.top) == (r.left, r.top)) {
+            break;
         }
-        side = side * 4 / 5;
+        r = fit_place((r.left + step, r.top + step, rw(&r), rh(&r)));
     }
+    r
 }
 
 impl Handler for Panel {
     fn on(&self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_EVENTS => self.drain(),
-            WM_FRAME_MOVED => self.hide_from_capture(),
+            WM_EXITSIZEMOVE => self.keep_place(),
+            WM_NEW_SETTINGS => {
+                // Способ могли настроить: прежнее предложение больше не нужно.
+                self.offer.set(None);
+                self.buttons();
+            }
+            WM_AREA => self.hide_from_capture(),
             WM_ESCAPE if self.chat_state().is_none() => self.close(),
             WM_SETFOCUS => unsafe {
                 let _ = SetFocus(Some(self.edit.get()));
             },
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_PAINT => self.paint(hwnd),
-            WM_SIZE => self.layout(),
+            WM_SIZE => {
+                self.layout();
+                // Окно растёт и само, когда прибавляются кнопки, и может закрыть область.
+                self.hide_from_capture();
+            }
             WM_MOVE => {
                 self.hide_from_capture();
                 return None;
@@ -1050,6 +1274,13 @@ impl Handler for Panel {
             }
             WM_DESTROY => {
                 self.cancel.borrow().store(true, Relaxed);
+                self.gone.store(true, Relaxed);
+                // Окно двигают и клавишами, а о них отдельного сообщения нет.
+                let cfg = app::cfg();
+                let still = self.opened.get() == win::window_rect(hwnd);
+                if cfg.remember_place && (cfg.translation_window.is_none() || !still) {
+                    self.keep_place();
+                }
                 if let Some(c) = self.chat_state() {
                     if let Some(r) = &*c.recorder.borrow() {
                         r.stop();

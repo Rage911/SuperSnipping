@@ -2,11 +2,12 @@
 
 use crate::api::{self, Access};
 use crate::app;
-use crate::config::{Config, Prompt, Service};
+use crate::config::{Config, Prompt, Reader, Service};
 use crate::hotkey::{self, Combo};
-use crate::i18n::{T, t, tf};
+use crate::i18n::{NAMES, T, t, tf};
 use crate::secrets;
 use crate::shot::Format;
+use crate::translate;
 use crate::util::*;
 use crate::win::{self, Handler, Spec};
 use std::cell::{Cell, RefCell};
@@ -28,6 +29,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w as wide};
 
 const OK: i32 = 1;
 const CANCEL: i32 = 2;
+const APPLY: i32 = 3;
 const TABS: i32 = 10;
 const GIF_SECONDS: i32 = 11;
 const GIF_MEGABYTES: i32 = 23;
@@ -51,15 +53,44 @@ const PROMPT_ADD: i32 = 37;
 const PROMPT_DELETE: i32 = 38;
 const PROMPT_NAME: i32 = 39;
 const PROMPT_TEXT: i32 = 40;
+const READER: i32 = 41;
+const TARGET: i32 = 42;
+const PLAIN_NOTE: i32 = 43;
+const AUTO_DOWNLOAD: i32 = 44;
+const LOCAL_LIST: i32 = 45;
+const LOCAL_DELETE: i32 = 46;
+const REMEMBER: i32 = 47;
 
 const FORMATS: [Format; 2] = [Format::Webp, Format::Png];
-const SERVICES: [Service; 2] = [Service::Claude, Service::OpenAi];
+const READERS: [Reader; 2] = [Reader::Model, Reader::Windows];
 
-/// Черновик: настройки меняются только после «Сохранить».
+/// Черновик: настройки меняются только после «Применить» или «ОК».
 struct Draft {
     cfg: Config,
-    keys: [String; 2],
+    /// Ключи всех сервисов в порядке `Service::ALL`.
+    keys: Vec<String>,
     combos: [Option<Combo>; 3],
+}
+
+/// При каком сервисе элемент вкладки нужен.
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Always,
+    Ai,
+    /// Переводчики без промпта.
+    Plain,
+    Local,
+}
+
+impl Group {
+    fn fits(self, s: Service) -> bool {
+        match self {
+            Group::Always => true,
+            Group::Ai => s.is_ai(),
+            Group::Plain => !s.is_ai(),
+            Group::Local => s == Service::Local,
+        }
+    }
 }
 
 pub struct Settings {
@@ -69,11 +100,15 @@ pub struct Settings {
     /// Фон страницы вкладки: подписи должны с ним сливаться.
     page: COLORREF,
     page_brush: HBRUSH,
-    /// Элементы двух вкладок.
-    pages: RefCell<[Vec<HWND>; 2]>,
+    /// Элементы вкладок: номер вкладки, группа и окно.
+    parts: RefCell<Vec<(usize, Group, HWND)>>,
+    /// Группа, в которую сейчас добавляются элементы.
+    group: Cell<Group>,
+    page_no: Cell<usize>,
     draft: RefCell<Draft>,
-    first_keys: [String; 2],
-    was_autostart: bool,
+    /// Ключи и автозапуск, как они сохранены сейчас.
+    saved_keys: RefCell<Vec<String>>,
+    was_autostart: Cell<bool>,
     /// Какая из кнопок сочетаний ждёт нажатия.
     listening: Cell<Option<usize>>,
     /// Программа сама меняет поля, реагировать на это не нужно.
@@ -82,11 +117,26 @@ pub struct Settings {
     focus: Cell<HWND>,
     /// Номер последней проверки ключа: ответы на прежние не нужны.
     check_no: Cell<u32>,
+    checking: Cell<bool>,
+    /// Сервис, язык и промпт, как они были в настройках в последний раз. Их меняют и в окне
+    /// перевода, пока параметры открыты.
+    seen: RefCell<(Service, String, usize)>,
+    /// Видит ли проверенная модель картинки.
+    sight: Cell<Option<bool>>,
+    /// Состояние проверки это предупреждение: его выделяем цветом.
+    alarm: Cell<bool>,
     tx: Sender<Checked>,
     rx: Receiver<Checked>,
 }
 
-type Checked = (u32, std::result::Result<Vec<String>, String>);
+type Checked = (u32, Found);
+
+/// Что выяснила проверка.
+enum Found {
+    /// `true`, если модель не выбрана и проверять больше нечего.
+    List(std::result::Result<Vec<String>, String>, bool),
+    Sight(std::result::Result<bool, String>),
+}
 
 impl Settings {
     pub fn open() -> Result<Rc<Settings>> {
@@ -94,10 +144,7 @@ impl Settings {
         let (cx, cy) = cursor();
         let mon = monitor_at(cx, cy);
         let dpi = dpi_at(&mon);
-        let keys = [
-            secrets::load(Service::Claude),
-            secrets::load(Service::OpenAi),
-        ];
+        let keys = Service::ALL.map(secrets::load).to_vec();
         let combos =
             [&cfg.hotkey_snip, &cfg.hotkey_translate, &cfg.hotkey_area].map(|s| Combo::parse(s));
         let (tx, rx) = channel();
@@ -121,29 +168,36 @@ impl Settings {
             )
         };
         let page = tab_page_color();
+        let seen = (cfg.service, cfg.target.clone(), cfg.prompt);
         let s = Rc::new(Settings {
             hwnd: Cell::new(HWND::default()),
             dpi,
             font,
             page,
             page_brush: unsafe { CreateSolidBrush(page) },
-            pages: RefCell::default(),
+            parts: RefCell::default(),
+            group: Cell::new(Group::Always),
+            page_no: Cell::new(0),
             draft: RefCell::new(Draft {
                 cfg,
                 keys: keys.clone(),
                 combos,
             }),
-            first_keys: keys,
-            was_autostart: app::autostart(),
+            saved_keys: RefCell::new(keys),
+            was_autostart: Cell::new(app::autostart()),
             listening: Cell::new(None),
             filling: Cell::new(false),
             focus: Cell::new(HWND::default()),
             check_no: Cell::new(0),
+            checking: Cell::new(false),
+            seen: RefCell::new(seen),
+            sight: Cell::new(None),
+            alarm: Cell::new(false),
             tx,
             rx,
         });
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = rect(0, 0, px(540, dpi), px(498, dpi));
+        let mut r = rect(0, 0, px(540, dpi), px(530, dpi));
         unsafe {
             let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
                 &mut r,
@@ -225,7 +279,7 @@ impl Settings {
             .unwrap_or_default();
             SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), None);
             if let Some(n) = page {
-                self.pages.borrow_mut()[n].push(h);
+                self.parts.borrow_mut().push((n, self.group.get(), h));
             }
             h
         }
@@ -322,7 +376,7 @@ impl Settings {
             WS_TABSTOP.0 | WS_CLIPSIBLINGS.0,
             NONE,
             TABS,
-            (10, 10, 520, 436),
+            (10, 10, 520, 468),
         );
         for (i, key) in [T::TabGeneral, T::TabTranslate].into_iter().enumerate() {
             let mut s = w(t(key));
@@ -392,9 +446,19 @@ impl Settings {
             self.add(Some(0), text, t(unit), 0, NONE, -1, (x + 56, 376, 56, 20));
         }
         self.note(0, -1, t(T::GifLimitNote), 402, 34);
+        self.check(0, REMEMBER, T::RememberPlace, 442);
 
         self.label(1, T::ServiceLabel, 48);
-        self.combo(1, SERVICE, false, 48, 346, &["Claude", t(T::ServiceOpenAi)]);
+        self.combo(
+            1,
+            SERVICE,
+            false,
+            48,
+            346,
+            &Service::ALL.map(translate::title),
+        );
+
+        self.group.set(Group::Ai);
         self.label(1, T::UrlLabel, 80);
         self.edit(1, URL, ES_AUTOHSCROLL, (160, 80, 346, 24));
         self.label(1, T::ModelLabel, 112);
@@ -402,28 +466,69 @@ impl Settings {
         self.label(1, T::KeyLabel, 144);
         self.edit(1, KEY, ES_AUTOHSCROLL | ES_PASSWORD, (160, 144, 246, 24));
         self.button(Some(1), CHECK, t(T::Check), (414, 143, 92, 26));
-        self.note(1, CHECK_STATUS, t(T::KeyStored), 174, 34);
-        self.label(1, T::PromptLabel, 222);
-        self.combo(1, PROMPTS, false, 222, 150, &[]);
-        self.button(Some(1), PROMPT_ADD, t(T::PromptAdd), (318, 221, 92, 26));
+        self.note(1, CHECK_STATUS, "", 174, 50);
+        self.label(1, T::ReaderLabel, 232);
+        self.combo(
+            1,
+            READER,
+            false,
+            232,
+            346,
+            &[t(T::ReaderModel), t(T::ReaderWindows)],
+        );
+        self.label(1, T::PromptLabel, 270);
+        self.combo(1, PROMPTS, false, 270, 150, &[]);
+        self.button(Some(1), PROMPT_ADD, t(T::PromptAdd), (318, 269, 92, 26));
         self.button(
             Some(1),
             PROMPT_DELETE,
             t(T::PromptDelete),
-            (414, 221, 92, 26),
+            (414, 269, 92, 26),
         );
-        self.label(1, T::PromptName, 254);
-        self.edit(1, PROMPT_NAME, ES_AUTOHSCROLL, (160, 254, 346, 24));
+        self.label(1, T::PromptName, 302);
+        self.edit(1, PROMPT_NAME, ES_AUTOHSCROLL, (160, 302, 346, 24));
         self.edit(
             1,
             PROMPT_TEXT,
             ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL.0 as i32,
-            (28, 288, 478, 124),
+            (28, 336, 478, 124),
         );
 
-        self.button(None, ABOUT, t(T::About), (10, 458, 130, 28));
-        self.button(None, OK, t(T::Save), (324, 458, 100, 28));
-        self.button(None, CANCEL, t(T::Cancel), (430, 458, 100, 28));
+        self.group.set(Group::Plain);
+        self.label(1, T::TargetLabel, 80);
+        let auto = tf(
+            T::TargetAuto,
+            translate::name(crate::i18n::texts(&self.draft.borrow().cfg.language).code),
+        );
+        let mut names = vec![auto.as_str()];
+        names.extend(NAMES.map(|n| n.1));
+        self.combo(1, TARGET, false, 80, 346, &names);
+        self.note(1, PLAIN_NOTE, "", 114, 66);
+
+        self.group.set(Group::Local);
+        self.check(1, AUTO_DOWNLOAD, T::AutoDownload, 188);
+        self.label(1, T::LocalModels, 220);
+        self.add(
+            Some(1),
+            wide!("STATIC"),
+            "",
+            SS_NOPREFIX.0,
+            NONE,
+            LOCAL_LIST,
+            (160, 224, 246, 140),
+        );
+        self.button(
+            Some(1),
+            LOCAL_DELETE,
+            t(T::PromptDelete),
+            (414, 219, 92, 26),
+        );
+        self.group.set(Group::Always);
+
+        self.button(None, ABOUT, t(T::About), (10, 490, 130, 28));
+        self.button(None, OK, t(T::Ok), (218, 490, 100, 28));
+        self.button(None, CANCEL, t(T::Cancel), (324, 490, 100, 28));
+        self.button(None, APPLY, t(T::Apply), (430, 490, 100, 28));
     }
 
     // ---- Чтение и запись полей ----
@@ -470,15 +575,19 @@ impl Settings {
         let index = |i: Option<usize>| i.unwrap_or(0);
 
         let format = index(FORMATS.iter().position(|f| *f == cfg.format));
-        let service = index(SERVICES.iter().position(|s| *s == cfg.service));
+        // Первым в списке стоит «как у приложения».
+        let target = index(NAMES.iter().position(|n| n.0 == cfg.target).map(|i| i + 1));
         self.put(GIF_SECONDS, &cfg.gif_seconds.to_string());
         self.put(GIF_MEGABYTES, &cfg.gif_megabytes.to_string());
         self.send(GIF_SECONDS, EM_SETLIMITTEXT, 4, 0);
         self.send(GIF_MEGABYTES, EM_SETLIMITTEXT, 3, 0);
         self.send(FORMAT, CB_SETCURSEL, format, 0);
-        self.send(SERVICE, CB_SETCURSEL, service, 0);
-        self.send(AUTOSTART, BM_SETCHECK, self.was_autostart as usize, 0);
+        self.send(SERVICE, CB_SETCURSEL, slot(cfg.service), 0);
+        self.send(TARGET, CB_SETCURSEL, target, 0);
+        self.send(AUTO_DOWNLOAD, BM_SETCHECK, cfg.auto_download as usize, 0);
+        self.send(AUTOSTART, BM_SETCHECK, self.was_autostart.get() as usize, 0);
         self.send(EXIT, BM_SETCHECK, cfg.exit_on_close as usize, 0);
+        self.send(REMEMBER, BM_SETCHECK, cfg.remember_place as usize, 0);
         self.send(HOTKEYS, BM_SETCHECK, cfg.hotkeys_enabled as usize, 0);
         self.send(AUTOSAVE, BM_SETCHECK, cfg.autosave as usize, 0);
         self.put(FOLDER, &cfg.save_dir.to_string_lossy());
@@ -489,18 +598,33 @@ impl Settings {
         self.fill_prompts();
         self.filling.set(false);
         self.enable();
+        self.touch(false);
     }
 
     fn enable(&self) {
-        let set = |id, on| unsafe {
-            let _ = EnableWindow(self.item(id), on);
-        };
         let hot = self.checked(HOTKEYS);
         for i in 0..3 {
-            set(HOTKEY0 + i, hot);
+            self.allow(HOTKEY0 + i, hot, HOTKEYS);
         }
         let many = self.draft.borrow().cfg.prompts.len() > 1;
-        set(PROMPT_DELETE, many);
+        self.allow(PROMPT_DELETE, many, PROMPTS);
+    }
+
+    /// Включает или гасит элемент. С погасшего курсор переходит на `next`, иначе окно перестало
+    /// бы слышать клавиатуру.
+    fn allow(&self, id: i32, on: bool, next: i32) {
+        let h = self.item(id);
+        unsafe {
+            if !on && GetFocus() == h {
+                let _ = SetFocus(Some(self.item(next)));
+            }
+            let _ = EnableWindow(h, on);
+        }
+    }
+
+    /// Есть ли что применять.
+    fn touch(&self, changed: bool) {
+        self.allow(APPLY, changed, OK);
     }
 
     fn show_combo(&self, i: usize, c: Option<Combo>) {
@@ -509,38 +633,97 @@ impl Settings {
     }
 
     fn fill_service(&self) {
-        let (e, key) = {
+        let (s, e, key) = {
             let d = self.draft.borrow();
-            (
-                d.cfg.endpoint().clone(),
-                d.keys[slot(d.cfg.service)].clone(),
-            )
+            let s = d.cfg.service;
+            (s, d.cfg.endpoint(s).cloned(), d.keys[slot(s)].clone())
         };
         self.filling.set(true);
-        self.put(URL, &e.url);
-        self.send(MODEL, CB_RESETCONTENT, 0, 0);
-        self.put(MODEL, &e.model);
-        self.put(KEY, &key);
-        self.put(CHECK_STATUS, t(T::KeyStored));
+        self.sight.set(None);
+        if let Some(e) = e {
+            self.put(URL, &e.url);
+            self.fill_models(&e.model, &e.recent, &[]);
+            self.put(KEY, &key);
+            let reader = READERS.iter().position(|r| *r == e.reader).unwrap_or(0);
+            self.send(READER, CB_SETCURSEL, reader, 0);
+            let note = if s == Service::LmStudio {
+                T::KeyOptional
+            } else {
+                T::KeyStored
+            };
+            self.check_status(t(note), false);
+        } else if s == Service::Local {
+            self.put(PLAIN_NOTE, t(T::LocalNote));
+            self.fill_local();
+        } else {
+            self.put(PLAIN_NOTE, t(T::MyMemoryNote));
+        }
         self.filling.set(false);
         // Проверка прежнего сервиса к новому не относится.
         self.check_no.set(self.check_no.get() + 1);
-        unsafe {
-            let _ = EnableWindow(self.item(CHECK), true);
+        self.checking.set(false);
+        self.allow(URL, !s.fixed_url(), SERVICE);
+        self.allow(CHECK, true, KEY);
+        self.show_page(self.page_no.get());
+    }
+
+    /// Список моделей: сверху те, которыми уже пользовались.
+    fn fill_models(&self, now: &str, recent: &[String], all: &[String]) {
+        let filling = self.filling.replace(true);
+        self.send(MODEL, CB_RESETCONTENT, 0, 0);
+        let rest = all.iter().filter(|m| !recent.contains(m));
+        for m in recent.iter().chain(rest) {
+            let s = w(m);
+            self.send(MODEL, CB_ADDSTRING, 0, s.as_ptr() as isize);
+        }
+        self.put(MODEL, now);
+        self.filling.set(filling);
+    }
+
+    /// После сохранения нынешняя модель попадает в начало списка.
+    fn fill_recent(&self) {
+        let e = {
+            let d = self.draft.borrow();
+            d.cfg.endpoint(d.cfg.service).cloned()
+        };
+        if let Some(e) = e {
+            let n = self.send(MODEL, CB_GETCOUNT, 0, 0).max(0) as usize;
+            let all: Vec<String> = (0..n).map(|i| self.list_item(MODEL, i)).collect();
+            self.fill_models(&e.model, &e.recent, &all);
         }
     }
 
+    fn list_item(&self, id: i32, i: usize) -> String {
+        let n = self.send(id, CB_GETLBTEXTLEN, i, 0).max(0) as usize;
+        let mut b = vec![0u16; n + 1];
+        self.send(id, CB_GETLBTEXT, i, b.as_mut_ptr() as isize);
+        from_wide(&b)
+    }
+
+    fn fill_local(&self) {
+        let (have, mb) = crate::local::installed();
+        let list: Vec<String> = have.iter().map(|(a, b)| format!("{a} → {b}")).collect();
+        let text = if have.is_empty() {
+            t(T::LocalNone).to_string()
+        } else {
+            format!("{}\r\n{mb} {}", list.join(",  "), t(T::Megabytes))
+        };
+        self.put(LOCAL_LIST, &text);
+        self.allow(LOCAL_DELETE, !have.is_empty(), SERVICE);
+    }
+
     fn read_service(&self) {
+        let reader = READERS[self.selected(READER)];
         let (url, model, key) = (self.get(URL), self.get(MODEL), self.get(KEY));
         let mut d = self.draft.borrow_mut();
-        let i = slot(d.cfg.service);
-        d.keys[i] = key.trim().into();
-        let e = match d.cfg.service {
-            Service::Claude => &mut d.cfg.claude,
-            Service::OpenAi => &mut d.cfg.openai,
+        let s = d.cfg.service;
+        let Some(e) = d.cfg.endpoint_mut(s) else {
+            return;
         };
         e.url = url.trim().into();
         e.model = model.trim().into();
+        e.reader = reader;
+        d.keys[slot(s)] = key.trim().into();
     }
 
     fn fill_prompts(&self) {
@@ -579,22 +762,24 @@ impl Settings {
     }
 
     fn show_page(&self, n: usize) {
-        let pages = self.pages.borrow().clone();
-        for (i, page) in pages.iter().enumerate() {
-            for h in page {
-                unsafe {
-                    let _ = ShowWindow(*h, if i == n { SW_SHOW } else { SW_HIDE });
-                    // Элементы вкладки должны лежать выше самой вкладки.
-                    let _ = SetWindowPos(
-                        *h,
-                        Some(HWND_TOP),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
+        self.page_no.set(n);
+        let service = self.draft.borrow().cfg.service;
+        let parts = self.parts.borrow().clone();
+        // С конца: тогда первый элемент окажется выше всех, и Tab пойдёт сверху вниз.
+        for (page, group, h) in parts.into_iter().rev() {
+            let on = page == n && group.fits(service);
+            unsafe {
+                let _ = ShowWindow(h, if on { SW_SHOW } else { SW_HIDE });
+                // Элементы вкладки должны лежать выше самой вкладки.
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -624,8 +809,10 @@ impl Settings {
         const DELETE: [u32; 2] = [0x2e, 0x08];
         if c.mods == 0 && DELETE.contains(&c.vk) {
             self.draft.borrow_mut().combos[i] = None;
+            self.touch(true);
         } else if c.usable() {
             self.draft.borrow_mut().combos[i] = Some(c);
+            self.touch(true);
         } else if c.vk != ESC {
             // Просто буква: ждём дальше настоящее сочетание.
             return hotkey::listen(self.hwnd.get());
@@ -633,54 +820,116 @@ impl Settings {
         self.stop_listening();
     }
 
+    fn check_status(&self, s: &str, alarm: bool) {
+        self.alarm.set(alarm);
+        self.put(CHECK_STATUS, s);
+    }
+
+    /// Спрашивает список моделей, а если модель выбрана, то проверяет и её саму: отвечает ли
+    /// она и видит ли картинки.
     fn check_key(&self) {
         self.read_service();
         let a = {
             let d = self.draft.borrow();
-            let e = d.cfg.endpoint();
+            let s = d.cfg.service;
+            let Some(e) = d.cfg.endpoint(s) else { return };
             Access {
-                service: d.cfg.service,
+                service: s,
                 url: e.url.clone(),
                 model: e.model.clone(),
-                key: d.keys[slot(d.cfg.service)].clone(),
+                key: d.keys[slot(s)].clone(),
             }
         };
-        self.put(CHECK_STATUS, t(T::Checking));
-        unsafe {
-            let _ = EnableWindow(self.item(CHECK), false);
-        }
+        self.sight.set(None);
+        self.check_status(t(T::Checking), false);
+        self.checking.set(true);
+        self.allow(CHECK, false, KEY);
+        let number = (1000 + random_number() % 9000).to_string();
+        let picture = number_picture(&number);
         let (tx, hwnd) = (self.tx.clone(), self.hwnd.get().0 as isize);
         let no = self.check_no.get() + 1;
         self.check_no.set(no);
         std::thread::spawn(move || {
-            if tx.send((no, api::models(&a))).is_ok() {
-                post(hwnd, WM_EVENTS, 0, 0);
+            let send = |f| {
+                if tx.send((no, f)).is_ok() {
+                    post(hwnd, WM_EVENTS, 0, 0);
+                }
+            };
+            send(Found::List(api::models(&a), a.model.is_empty()));
+            if !a.model.is_empty() {
+                send(Found::Sight(
+                    picture.and_then(|p| api::sees(&a, p, &number)),
+                ));
             }
         });
     }
 
     fn checked_key(&self) {
-        while let Ok((no, r)) = self.rx.try_recv() {
+        while let Ok((no, found)) = self.rx.try_recv() {
             if no != self.check_no.get() {
                 continue;
             }
-            unsafe {
-                let _ = EnableWindow(self.item(CHECK), true);
+            let model = self.get(MODEL);
+            let last = matches!(found, Found::Sight(_) | Found::List(_, true));
+            if last {
+                self.checking.set(false);
+                self.allow(CHECK, true, KEY);
             }
-            match r {
-                Ok(list) => {
-                    let now = self.get(MODEL);
-                    self.send(MODEL, CB_RESETCONTENT, 0, 0);
-                    for m in &list {
-                        let s = w(m);
-                        self.send(MODEL, CB_ADDSTRING, 0, s.as_ptr() as isize);
+            match found {
+                Found::List(Ok(list), _) => {
+                    let recent = {
+                        let d = self.draft.borrow();
+                        let e = d.cfg.endpoint(d.cfg.service);
+                        e.map(|e| e.recent.clone()).unwrap_or_default()
+                    };
+                    self.fill_models(&model, &recent, &list);
+                    if last {
+                        self.check_status(&tf(T::CheckOk, &list.len().to_string()), false);
                     }
-                    self.put(MODEL, &now);
-                    self.put(CHECK_STATUS, &tf(T::CheckOk, &list.len().to_string()));
                 }
-                Err(e) => self.put(CHECK_STATUS, &e),
+                Found::List(Err(e), true) => self.check_status(&e, true),
+                // Не у всех серверов есть список моделей: решит ответ самой модели.
+                Found::List(Err(_), false) => {}
+                Found::Sight(Ok(sees)) => {
+                    {
+                        let mut d = self.draft.borrow_mut();
+                        let s = d.cfg.service;
+                        if let Some(e) = d.cfg.endpoint_mut(s) {
+                            e.remember();
+                        }
+                    }
+                    self.sight.set(Some(sees));
+                    self.show_sight();
+                    self.touch(true);
+                }
+                Found::Sight(Err(e)) => self.check_status(&e, true),
             }
         }
+    }
+
+    /// Говорит, что умеет модель, и предупреждает, если это расходится с выбором ниже.
+    fn show_sight(&self) {
+        let Some(sees) = self.sight.get() else { return };
+        let reader = READERS[self.selected(READER)];
+        let (can, advice) = match (sees, reader) {
+            (true, Reader::Model) => (T::CheckSees, None),
+            (true, Reader::Windows) => (T::CheckSees, Some(T::CheckUseModel)),
+            (false, Reader::Windows) => (T::CheckBlind, None),
+            (false, Reader::Model) => (T::CheckBlind, Some(T::CheckUseWindows)),
+        };
+        let mut s = t(can).to_string();
+        if let Some(a) = advice {
+            s.push(' ');
+            s.push_str(t(a));
+        }
+        self.check_status(&s, advice.is_some());
+    }
+
+    fn delete_models(&self) {
+        if let Err(e) = crate::local::remove_all() {
+            self.complain(&e.to_string());
+        }
+        self.fill_local();
     }
 
     fn pick_folder(&self) {
@@ -690,56 +939,110 @@ impl Settings {
         }
     }
 
-    fn save(&self) {
+    /// Сохраняет настройки. `false`, если что-то помешало.
+    fn save(&self) -> bool {
         self.stop_listening();
         self.read_service();
         self.read_prompt();
         let on = self.checked(HOTKEYS);
-        let format = FORMATS[self.selected(FORMAT)];
+        let combos = self.draft.borrow().combos;
+        let same = [(0, 1), (0, 2), (1, 2)]
+            .iter()
+            .any(|&(a, b)| combos[a].is_some() && combos[a] == combos[b]);
+        if on && same {
+            self.complain(t(T::HotkeySame));
+            return false;
+        }
+        // Пока окно открыто, программа могла запомнить своё: место окна, инструмент, формат записи.
+        // Поэтому берём нынешние настройки и меняем в них только то, что есть в этом окне.
+        let mut cfg = (*app::cfg()).clone();
         // Пустое поле значит то же, что и ноль: предела нет.
         let number = |id| self.get(id).trim().parse::<u32>().unwrap_or(0);
-        let (seconds, megabytes) = (number(GIF_SECONDS), number(GIF_MEGABYTES));
-        let (autosave, dir) = (self.checked(AUTOSAVE), PathBuf::from(self.get(FOLDER)));
-        let exit = self.checked(EXIT);
-        let (cfg, keys, same) = {
-            let mut d = self.draft.borrow_mut();
-            d.cfg.gif_seconds = seconds;
-            d.cfg.gif_megabytes = megabytes;
-            d.cfg.format = format;
-            d.cfg.exit_on_close = exit;
-            d.cfg.hotkeys_enabled = on;
-            d.cfg.autosave = autosave;
-            d.cfg.save_dir = dir;
-            let name = |c: Option<Combo>| c.map_or(String::new(), |c| c.to_string());
-            d.cfg.hotkey_snip = name(d.combos[0]);
-            d.cfg.hotkey_translate = name(d.combos[1]);
-            d.cfg.hotkey_area = name(d.combos[2]);
-            let c = d.combos;
-            let same = [(0, 1), (0, 2), (1, 2)]
-                .iter()
-                .any(|&(a, b)| c[a].is_some() && c[a] == c[b]);
-            (d.cfg.clone(), d.keys.clone(), same)
+        let name = |c: Option<Combo>| c.map_or(String::new(), |c| c.to_string());
+        cfg.gif_seconds = number(GIF_SECONDS);
+        cfg.gif_megabytes = number(GIF_MEGABYTES);
+        cfg.format = FORMATS[self.selected(FORMAT)];
+        cfg.exit_on_close = self.checked(EXIT);
+        cfg.hotkeys_enabled = on;
+        cfg.autosave = self.checked(AUTOSAVE);
+        cfg.save_dir = PathBuf::from(self.get(FOLDER));
+        cfg.hotkey_snip = name(combos[0]);
+        cfg.hotkey_translate = name(combos[1]);
+        cfg.hotkey_area = name(combos[2]);
+        cfg.remember_place = self.checked(REMEMBER);
+        cfg.auto_download = self.checked(AUTO_DOWNLOAD);
+        cfg.target = match self.selected(TARGET) {
+            0 => "auto".into(),
+            n => NAMES[n - 1].0.into(),
         };
-        if on && same {
-            return self.complain(t(T::HotkeySame));
+        let keys = {
+            let mut d = self.draft.borrow_mut();
+            let s = d.cfg.service;
+            if let Some(e) = d.cfg.endpoint_mut(s) {
+                e.remember();
+            }
+            cfg.service = s;
+            cfg.claude = d.cfg.claude.clone();
+            cfg.openrouter = d.cfg.openrouter.clone();
+            cfg.lmstudio = d.cfg.lmstudio.clone();
+            cfg.openai = d.cfg.openai.clone();
+            cfg.prompts = d.cfg.prompts.clone();
+            cfg.prompt = d.cfg.prompt;
+            d.keys.clone()
+        };
+        let before = self.saved_keys.borrow().clone();
+        let done = self.save_keys(&keys).and_then(|()| {
+            let auto = self.checked(AUTOSTART);
+            if auto != self.was_autostart.get() {
+                app::set_autostart(auto).map_err(|e| e.message())?;
+                self.was_autostart.set(auto);
+            }
+            app::apply_settings(cfg.clone()).map_err(|e| e.to_string())
+        });
+        if let Err(e) = done {
+            // Новый ключ не должен остаться при старом адресе.
+            let _ = self.save_keys(&before);
+            self.complain(&format!("{}\n{e}", t(T::ErrConfigSave)));
+            return false;
         }
-        for (i, s) in SERVICES.into_iter().enumerate() {
-            if keys[i] != self.first_keys[i]
-                && let Err(e) = secrets::save(s, &keys[i])
-            {
-                return self.complain(&format!("{}\n{}", t(T::ErrConfigSave), e.message()));
+        *self.seen.borrow_mut() = (cfg.service, cfg.target, cfg.prompt);
+        self.touch(false);
+        true
+    }
+
+    fn save_keys(&self, keys: &[String]) -> std::result::Result<(), String> {
+        for (i, s) in Service::ALL.into_iter().enumerate() {
+            let changed = keys[i] != self.saved_keys.borrow()[i];
+            if changed {
+                secrets::save(s, &keys[i]).map_err(|e| e.message())?;
+                self.saved_keys.borrow_mut()[i] = keys[i].clone();
             }
         }
-        let auto = self.checked(AUTOSTART);
-        if auto != self.was_autostart
-            && let Err(e) = app::set_autostart(auto)
-        {
-            return self.complain(&format!("{}\n{}", t(T::ErrConfigSave), e.message()));
+        Ok(())
+    }
+
+    /// Сервис, язык или промпт сменили в окне перевода: показываем то же и здесь, иначе «ОК»
+    /// вернул бы прежний выбор.
+    fn follow_choice(&self) {
+        let c = app::cfg();
+        let now = (c.service, c.target.clone(), c.prompt);
+        let old = self.seen.replace(now.clone());
+        if now.0 != old.0 {
+            self.read_service();
+            self.draft.borrow_mut().cfg.service = now.0;
+            self.send(SERVICE, CB_SETCURSEL, slot(now.0), 0);
+            self.fill_service();
         }
-        if let Err(e) = app::apply_settings(cfg) {
-            return self.complain(&format!("{}\n{e}", t(T::ErrConfigSave)));
+        if now.1 != old.1 {
+            let n = NAMES.iter().position(|n| n.0 == now.1);
+            self.send(TARGET, CB_SETCURSEL, n.map_or(0, |i| i + 1), 0);
         }
-        win::destroy(self.hwnd.get());
+        let same_list = self.draft.borrow().cfg.prompts.len() == c.prompts.len();
+        if now.2 != old.2 && same_list {
+            self.read_prompt();
+            self.draft.borrow_mut().cfg.prompt = now.2;
+            self.fill_prompts();
+        }
     }
 
     fn complain(&self, s: &str) {
@@ -750,8 +1053,41 @@ impl Settings {
     }
 
     fn command(&self, id: i32, note: u32) {
+        let edited = match id {
+            EXIT | AUTOSTART | HOTKEYS | AUTOSAVE | AUTO_DOWNLOAD | REMEMBER => note == BN_CLICKED,
+            SERVICE | FORMAT | READER | TARGET | PROMPTS => note == CBN_SELCHANGE,
+            MODEL => note == CBN_SELCHANGE || note == CBN_EDITCHANGE,
+            URL | KEY | PROMPT_NAME | PROMPT_TEXT | GIF_SECONDS | GIF_MEGABYTES | FOLDER => {
+                note == EN_CHANGE
+            }
+            PROMPT_ADD | PROMPT_DELETE => true,
+            _ => false,
+        };
+        if edited {
+            self.touch(true);
+        }
         match id {
-            OK => self.save(),
+            OK => {
+                if self.save() {
+                    win::destroy(self.hwnd.get());
+                }
+            }
+            APPLY => {
+                if self.save() {
+                    self.fill_recent();
+                }
+            }
+            LOCAL_DELETE => self.delete_models(),
+            READER if edited => self.show_sight(),
+            // Прежняя проверка относилась к другой модели, адресу или ключу.
+            MODEL | URL | KEY if edited => {
+                if self.sight.take().is_some() || self.checking.replace(false) {
+                    self.check_no.set(self.check_no.get() + 1);
+                    self.allow(CHECK, true, KEY);
+                    self.check_status("", false);
+                }
+            }
+
             CANCEL => win::destroy(self.hwnd.get()),
             HOTKEYS => {
                 self.stop_listening();
@@ -762,7 +1098,7 @@ impl Settings {
             CHECK => self.check_key(),
             SERVICE if note == CBN_SELCHANGE => {
                 self.read_service();
-                let s = SERVICES[self.selected(SERVICE)];
+                let s = Service::ALL[self.selected(SERVICE)];
                 self.draft.borrow_mut().cfg.service = s;
                 self.fill_service();
             }
@@ -830,10 +1166,23 @@ fn tab_page_color() -> COLORREF {
 }
 
 fn slot(s: Service) -> usize {
-    match s {
-        Service::Claude => 0,
-        Service::OpenAi => 1,
-    }
+    Service::ALL.iter().position(|x| *x == s).unwrap_or(0)
+}
+
+/// Число для проверки модели, каждый раз другое.
+fn random_number() -> u32 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.subsec_nanos() / 1000)
+}
+
+/// Картинка с числом: по ответу видно, смотрит ли модель на картинки.
+pub fn number_picture(number: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut c = crate::draw::Canvas::new(360, 160).map_err(|e| e.message())?;
+    let all = rect(0, 0, 360, 160);
+    c.pix().fill(&all, 0xffffff);
+    let fonts = crate::draw::Fonts::new(480);
+    c.text(number, &all, fonts.ui, 0x101010, DT_CENTER);
+    c.crop(&all).ok_or("no picture")?.png()
 }
 
 fn pick_folder(owner: HWND, start: &str) -> Result<Option<PathBuf>> {
@@ -881,6 +1230,7 @@ impl Handler for Settings {
             }
             WM_COMBO => self.caught(Combo::unpack(wp.0 as u32)),
             WM_EVENTS => self.checked_key(),
+            WM_NEW_SETTINGS => self.follow_choice(),
             // Настоящий диалог сам помнит, где был курсор, а обычному окну нужно помочь.
             WM_ACTIVATE if wp.0 & 0xffff == 0 => {
                 self.stop_listening();
@@ -890,6 +1240,11 @@ impl Handler for Settings {
                 }
             }
             WM_ACTIVATE => {
+                // Пока окно было в стороне, перевод мог загрузить новую модель.
+                let local = self.draft.borrow().cfg.service == Service::Local;
+                if local && !self.item(LOCAL_LIST).is_invalid() {
+                    self.fill_local();
+                }
                 let f = self.focus.get();
                 let f = if f.is_invalid() { self.item(TABS) } else { f };
                 unsafe {
@@ -898,7 +1253,9 @@ impl Handler for Settings {
             }
             WM_CTLCOLORSTATIC => unsafe {
                 let dc = HDC(wp.0 as *mut _);
-                SetTextColor(dc, crate::draw::colorref(0x1b1b1b));
+                let alarm = self.alarm.get() && lp.0 == self.item(CHECK_STATUS).0 as isize;
+                let ink = if alarm { 0xc42b1c } else { 0x1b1b1b };
+                SetTextColor(dc, crate::draw::colorref(ink));
                 SetBkColor(dc, self.page);
                 return Some(LRESULT(self.page_brush.0 as isize));
             },

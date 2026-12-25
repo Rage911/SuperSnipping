@@ -100,6 +100,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fxtranslate"
+version = "0.5.1"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -325,11 +332,13 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "supersnipping"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "color_quant",
  "embed-resource",
+ "flate2",
+ "fxtranslate",
  "gif",
  "libwebp-sys",
  "png",

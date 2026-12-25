@@ -1,15 +1,39 @@
 # SuperSnipping
 
-A light snipping tool for Windows 10 and 11. Select an area and the screenshot is already in the clipboard. It also translates screenshots with AI, watches a pinned area of the screen, draws on snips and records MP4 and GIF. One small exe, no installation.
+A light snipping tool for Windows 10 and 11. Select an area and the screenshot is already in the clipboard. It also translates screenshots, offline or with AI, watches a pinned area of the screen, draws on snips and records MP4 and GIF. One small exe, no installation.
+
+![The main window: a snip with a neon arrow and an oval drawn on it](docs/main.png)
 
 ## Download
 
 Get `SuperSnipping.exe` from the [latest release](https://github.com/Rage911/SuperSnipping/releases/latest), put it in any folder and run it. The program is not signed, so Windows SmartScreen may warn you on the first start: choose **More info**, then **Run anyway**.
 
+## Screenshots
+
+Offline translation of a snip, here from Chinese:
+
+![A notice in Chinese and the translation window beside it](docs/translate.png)
+
+A pinned area over a chat: each press of **Translate** adds only the new messages.
+
+![A frame around a chat and a window with the translated messages](docs/area.png)
+
+An animated drawing, saved by the app as a GIF:
+
+![An arrow and an oval draw themselves on a chart and flicker](docs/animated.gif)
+
+<details>
+<summary>Translation settings</summary>
+
+![The translation tab of the settings](docs/settings.png)
+
+</details>
+
 ## Features
 
 - **Snip to clipboard.** Nothing to confirm: release the mouse button and paste.
-- **Translation with AI**, using your own API key: Claude or any OpenAI-compatible service, including local ones such as Ollama. The prompts are yours to edit.
+- **Offline translation** between ten languages. No key and no account: the model for a language is downloaded once, and after that the text never leaves your computer.
+- **Translation with AI**, using your own API key: Claude, OpenRouter or any OpenAI-compatible service, including local ones such as LM Studio and Ollama. Text-only models work too. The prompts are yours to edit.
 - **Pinned area.** A frame stays on the screen, for example over a chat, and one button translates only what is new in it.
 - **Drawing.** Arrow, rectangle, oval, pen and highlighter in any color. All except the highlighter can have a neon glow.
 - **Animated drawings.** Lines can draw themselves or flicker; the result is a GIF, copied to the clipboard as soon as it is ready.
@@ -24,7 +48,8 @@ Shortcuts, start with Windows and automatic saving are off until you turn them o
 ### Snips
 
 - **New** (`Ctrl+N`): drag over an area. `Enter` takes the full screen, `Esc` or the right mouse button cancels.
-- **Snip and translate** (**Translate** in the tray menu): the area you select is translated right away. When a snip is already open, **Translate** translates that snip.
+- **Snip and translate** (**Translate** in the tray menu): the area you select is translated right away. When a snip is already open, **Translate** translates that snip and stays pressed: every new snip is translated too, in the same window. Press it again to stop.
+- The translation opens beside the snip. To have it open where you last left it, and in the same size, turn on **Open the translation window where I left it** in the settings.
 - **Pin area**: the frame stays on the screen. Move it by the tab on top, resize it by the edges. **Unpin** removes the frame and brings the main window back.
 
 ### Drawing
@@ -57,22 +82,34 @@ GIF recordings are limited to 60 seconds and 10 MB by default. A GIF that is too
 
 ## Setting up translation
 
-Open the settings, go to the **Translation** tab, choose the service and enter your API key:
+Nothing needs to be set up: the first translation downloads the offline model it needs (13 to 35 MB for each language) and works without the internet from then on. Languages: English, Ukrainian, Russian, German, Spanish, French, Italian, Polish, Portuguese and Chinese. A pair without English goes through English, so it needs two models. Everyday text comes out well; slang, names and long sentences are better left to an AI service.
 
+Offline translation needs a processor with AVX2: most Intel Core since 2013 and AMD Ryzen have it, many Celeron, Pentium and Atom models do not. On others choose another service.
+
+If you would rather confirm each download, clear **Download translation models without asking** in the settings. The same page shows the downloaded models and deletes them.
+
+Other services are chosen in the settings, on the **Translation** tab, or in the menu of the translation window:
+
+- **MyMemory**: a free online service that needs no key, up to 5000 characters a day.
 - **Claude**: a key from the Claude Console.
-- **OpenAI-compatible**: OpenAI, OpenRouter, Gemini, Ollama and others. Enter the address and a model that understands images.
+- **OpenRouter**: a key and the name of a model; the address is filled in.
+- **LM Studio**: a model on your own computer. Start the server in LM Studio; no key is needed.
+- **OpenAI-compatible**: OpenAI, Gemini, Ollama and others. Enter the address, the key and the model.
 
-**Check** tests the key for free and loads the list of models.
+**Check** asks the chosen model to read a number from a small picture, so you see at once whether it works and whether it can see pictures. If it cannot, choose **Read by Windows** under **Text on the snip**: Windows then recognizes the text and the model gets only the text. For a paid service the check costs a fraction of a cent.
+
+Offline translation, MyMemory and text-only models depend on the text recognition built into Windows, which knows only the languages installed there. To add one, open the menu with the text language in the translation window and choose **Add a language to Windows**.
 
 ## Privacy
 
-- A snip leaves your computer only when you ask for a translation or press **Recognize with AI**. It is sent to the service you chose and nowhere else.
+- With offline translation nothing leaves your computer. The models are downloaded from this repository.
+- With any other service, a snip or its text is sent only when you ask for a translation, press **Recognize with AI** or take a snip while **Translate** is pressed, to the service you chose and nowhere else. MyMemory may store the text it receives.
 - **Copy text** works on your computer with the recognition languages installed in Windows.
 - API keys are kept in Windows Credential Manager, never in the settings file.
 - Recordings and GIFs made for the clipboard are kept in `%TEMP%\SuperSnipping`. Files older than a day are deleted when the program starts.
 - There is no telemetry and no update check.
 
-Settings are stored in `config.json` next to the exe, or in `%APPDATA%\SuperSnipping` if that folder is read-only. If the program crashes, the details go to `error.log` in the same place.
+Settings are stored in `config.json` next to the exe, translation models in the `models` folder beside it, or in `%APPDATA%\SuperSnipping` if that folder is read-only. If the program crashes, the details go to `error.log` in the same place.
 
 ## Building
 
@@ -83,6 +120,8 @@ cargo build --release
 ```
 
 The program appears at `target\release\SuperSnipping.exe`. Run the tests with `cargo test`.
+
+Offline translation uses the [Firefox Translations](https://github.com/mozilla/translations) models and the [fxtranslate](https://crates.io/crates/fxtranslate) engine, both under the Mozilla Public License 2.0. The engine is in `third_party/fxtranslate` with small changes listed in its `CHANGES.md`.
 
 Licenses of the libraries used are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 

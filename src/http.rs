@@ -116,6 +116,28 @@ pub fn request(
     cancel: &AtomicBool,
     mut on_chunk: impl FnMut(u32, &[u8]),
 ) -> Result<u32, NetError> {
+    send(method, url, headers, body, cancel, false, &mut on_chunk)
+}
+
+/// Скачивает файл. Ключей в таком запросе нет, поэтому переадресация разрешена: GitHub отдаёт
+/// файлы с другого своего адреса.
+pub fn fetch(
+    url: &Url,
+    cancel: &AtomicBool,
+    on_chunk: &mut dyn FnMut(u32, &[u8]),
+) -> Result<u32, NetError> {
+    send("GET", url, &[], &[], cancel, true, on_chunk)
+}
+
+fn send(
+    method: &str,
+    url: &Url,
+    headers: &[(String, String)],
+    body: &[u8],
+    cancel: &AtomicBool,
+    follow: bool,
+    on_chunk: &mut dyn FnMut(u32, &[u8]),
+) -> Result<u32, NetError> {
     let stop = || {
         if cancel.load(Relaxed) {
             Err(NetError::Cancelled)
@@ -137,8 +159,9 @@ pub fn request(
             PCWSTR::null(),
             0,
         ))?;
-        // Приём ждём дольше: модель может подумать, прежде чем начать отвечать.
-        WinHttpSetTimeouts(session.0, 10_000, 15_000, 60_000, 120_000).map_err(net_error)?;
+        // Приём ждём дольше: модель может подумать, прежде чем начать отвечать. А файлы отдают сразу.
+        let wait = if follow { 20_000 } else { 120_000 };
+        WinHttpSetTimeouts(session.0, 10_000, 15_000, 60_000, wait).map_err(net_error)?;
         let conn = Handle::new(WinHttpConnect(session.0, pw(&host), url.port, 0))?;
         let flags = if url.secure {
             WINHTTP_FLAG_SECURE
@@ -155,12 +178,14 @@ pub fn request(
             flags,
         ))?;
         // Переадресация унесла бы ключ API на чужой сервер.
-        WinHttpSetOption(
-            Some(req.0 as *const _),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes()),
-        )
-        .map_err(net_error)?;
+        if !follow {
+            WinHttpSetOption(
+                Some(req.0 as *const _),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes()),
+            )
+            .map_err(net_error)?;
+        }
         stop()?;
         WinHttpSendRequest(
             req.0,
@@ -183,7 +208,7 @@ pub fn request(
             std::ptr::null_mut(),
         )
         .map_err(net_error)?;
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             stop()?;
             let mut ready = 0u32;
