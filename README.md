@@ -22,6 +22,10 @@ An animated drawing, saved by the app as a GIF:
 
 ![An arrow and an oval draw themselves on a chart and flicker](docs/animated.gif)
 
+On a recording, an arrow can stick to a moving element. Here the tail stays in place and the tip follows the bee:
+
+![A neon arrow keeps pointing at a flying bee](docs/following.gif)
+
 <details>
 <summary>Translation settings</summary>
 
