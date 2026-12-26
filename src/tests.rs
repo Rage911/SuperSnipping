@@ -734,7 +734,7 @@ fn samples_are_translated_in_place() {
             );
         }
         let read = a.elapsed();
-        let blocks = inplace::find(&lines, |l| inplace::tone(&shot, l));
+        let blocks = inplace::find(&lines, &shot);
         let all: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
         let from = language::guess(&all.join("\n")).unwrap_or("en");
         let tr = local::Translator::load_from(&root, &local::route(from, &to).unwrap()).unwrap();
@@ -781,7 +781,7 @@ fn speed_in_place() {
         let read = a.elapsed();
         let a = Instant::now();
         let longer = |s: &str| s.replace('e', "ещ");
-        let texts: Vec<_> = inplace::find(&lines, |l| inplace::tone(&shot, l))
+        let texts: Vec<_> = inplace::find(&lines, &shot)
             .into_iter()
             .map(|b| {
                 let s = longer(&b.text);

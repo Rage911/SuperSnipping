@@ -896,6 +896,31 @@ impl Home {
         self.buttons();
     }
 
+    /// Меню: выделить область или закрепить то место, где сделан открытый снимок.
+    fn pin(&self) {
+        let here = if self.is_movie() {
+            T::PinClip
+        } else {
+            T::PinSnip
+        };
+        let items = [
+            (1, t(T::PinSelect).to_string(), false),
+            (2, t(here).to_string(), false),
+        ];
+        let at = self.top.below(self.hwnd.get(), PIN);
+        match popup(self.hwnd.get(), at, &items) {
+            1 => app::start_soon(Mode::Pin),
+            2 => {
+                let at = self.pic.borrow().as_ref().map(|p| p.at);
+                if let Some(at) = at {
+                    self.step_aside();
+                    app::pin(at);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // ---- Анимация ----
 
     fn animate(&self) {
@@ -1654,7 +1679,8 @@ impl Home {
                 key(T::SaveAs, "Ctrl+S")
             };
             top.push(icon(SAVE, '\u{e792}', &save).enabled(!movie || gif.is_some()));
-            top.push(icon(PIN, '\u{e718}', t(T::PinArea)));
+            let pin = Btn::new(PIN, Face::Icon('\u{e718}'), t(T::PinArea), t(T::PinTip));
+            top.push(pin.menu().gap());
             let (label, tip) = if movie {
                 (t(T::Effect), T::EffectTip)
             } else {
@@ -1773,13 +1799,7 @@ impl Home {
                 self.copy();
             }
             SAVE => self.save_as(),
-            PIN => {
-                let at = self.pic.borrow().as_ref().map(|p| p.at);
-                if let Some(at) = at {
-                    self.step_aside();
-                    app::pin(at);
-                }
-            }
+            PIN => self.pin(),
             UNDO => self.undo(),
             REDO => self.redo(),
             ANIMATE => self.animate(),

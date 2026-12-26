@@ -21,11 +21,18 @@ const LEAST: i32 = 8;
 
 /// Собирает абзацы для перевода на месте. Пункты меню и кнопки, прочитанные одной строкой,
 /// разделяются, а значки и маркеры списков остаются на снимке как есть.
-///
+pub fn find(lines: &[Line], s: &Shot) -> Vec<Block> {
+    gather(lines, |l| tone(s, l), |a, b| unread(s, a, b))
+}
+
 /// `tone` это цвет букв строки: рядом с сообщением игрока бывает системное, и отличается оно
-/// только цветом.
-pub fn find(lines: &[Line], tone: impl Fn(&Line) -> Rgb) -> Vec<Block> {
-    let mut parts: Vec<Line> = lines.iter().flat_map(split).collect();
+/// только цветом. `unread` говорит, что между словами не пусто, а непрочитанный текст.
+fn gather(
+    lines: &[Line],
+    tone: impl Fn(&Line) -> Rgb,
+    unread: impl Fn(&Word, &Word) -> bool,
+) -> Vec<Block> {
+    let mut parts: Vec<Line> = lines.iter().flat_map(|l| split(l, &unread)).collect();
     parts.sort_by(|a, b| a.top.total_cmp(&b.top));
     let mut columns: Vec<Vec<Line>> = Vec::new();
     for l in parts {
@@ -105,14 +112,51 @@ pub fn tone(s: &Shot, l: &Line) -> Rgb {
     mean(&ink)
 }
 
+/// Есть ли между словами непрочитанные иероглифы. Движок пропускает их поодиночке, и без этой
+/// проверки фраза распалась бы на куски, у которых по отдельности нет смысла.
+fn unread(s: &Shot, a: &Word, b: &Word) -> bool {
+    let near = |w: &Word| w.text.chars().any(is_cjk);
+    let em = (a.bottom - a.top).max(b.bottom - b.top);
+    let gap = RECT {
+        left: a.right.ceil() as i32,
+        top: a.top.min(b.top) as i32,
+        right: b.left as i32,
+        bottom: a.bottom.max(b.bottom).ceil() as i32,
+    };
+    let Some(r) = intersect(&gap, &rect(0, 0, s.w, s.h)) else {
+        return false;
+    };
+    if !(near(a) || near(b)) || rw(&r) as f32 > em * 5.0 {
+        return false;
+    }
+    let all = (r.top..r.bottom).flat_map(|y| (r.left..r.right).map(move |x| (x, y)));
+    let Some(back) = usual(all.map(|(x, y)| pixel(s, x, y))) else {
+        return false;
+    };
+    // Самая широкая пустая полоса: между пунктами меню она есть, а между иероглифами нет.
+    let (mut blank, mut most, mut inked) = (0, 0, 0);
+    for x in r.left..r.right {
+        let ink = (r.top..r.bottom).any(|y| distance(pixel(s, x, y), back) > 90);
+        blank = if ink { 0 } else { blank + 1 };
+        most = most.max(blank);
+        inked += ink as i32;
+    }
+    inked as f32 > em * 0.5 && (most as f32) < em * 0.7
+}
+
 /// Делит строку там, где между словами слишком широко, и убирает по краям то, что не текст.
-fn split(l: &Line) -> Vec<Line> {
+fn split(l: &Line, unread: &impl Fn(&Word, &Word) -> bool) -> Vec<Line> {
     let em = l.em();
     let mut out = Vec::new();
     let mut parts: Vec<Vec<Word>> = Vec::new();
     for w in &l.words {
         match parts.last_mut() {
-            Some(p) if p.last().is_some_and(|a| w.left - a.right <= em) => p.push(w.clone()),
+            Some(p)
+                if p.last()
+                    .is_some_and(|a| w.left - a.right <= em || unread(a, w)) =>
+            {
+                p.push(w.clone())
+            }
             _ => parts.push(vec![w.clone()]),
         }
     }
@@ -1294,7 +1338,7 @@ mod tests {
     }
 
     fn texts(words: Vec<Word>) -> Vec<String> {
-        split(&Line::of(words).unwrap())
+        split(&Line::of(words).unwrap(), &|_, _| false)
             .into_iter()
             .map(|l| l.text)
             .collect()
@@ -1334,18 +1378,42 @@ mod tests {
         assert_eq!(mono("A"), ["A subdirectory or file is a"]);
         let dash = |next| {
             let l = Line::of(vec![word("—", 10.0, 24.0), word(next, 30.0, 70.0)]);
-            let l = split(&l.unwrap()).remove(0);
+            let l = split(&l.unwrap(), &|_, _| false).remove(0);
             (l.text, l.item)
         };
         assert_eq!(dash("it"), ("— it".into(), false));
         assert_eq!(dash("Yes"), ("Yes".into(), true));
         let list = Line::of(vec![word("•", 10.0, 14.0), word("Bread", 30.0, 70.0)]).unwrap();
         assert!(list.item);
-        assert!(split(&list)[0].item);
+        assert!(split(&list, &|_, _| false)[0].item);
         // Маркер далеко от текста.
         let list = Line::of(vec![word("•", 10.0, 14.0), word("Bread", 44.0, 84.0)]).unwrap();
-        let l = split(&list).pop().unwrap();
+        let l = split(&list, &|_, _| false).pop().unwrap();
         assert_eq!((l.text.as_str(), l.item), ("Bread", true));
+    }
+
+    #[test]
+    fn unread_hieroglyphs_do_not_break_the_phrase() {
+        let page = |marks: &[(i32, i32)]| {
+            let mut s = Shot::new(200, 40, vec![255; 200 * 40 * 4]);
+            for (from, to) in marks {
+                for (x, y) in (*from..*to).flat_map(|x| (12..22).map(move |y| (x, y))) {
+                    put(&mut s, x, y, [20; 3]);
+                }
+            }
+            s
+        };
+        let count = |s: &Shot, a: &str, b: &str| {
+            let l = Line::of(vec![word(a, 10.0, 24.0), word(b, 72.0, 86.0)]).unwrap();
+            split(&l, &|a, b| unread(s, a, b)).len()
+        };
+        // Между словами три знака, которые распознавание пропустило.
+        let whole = page(&[(26, 38), (41, 53), (56, 69)]);
+        assert_eq!(count(&whole, "我", "好"), 1);
+        assert_eq!(count(&whole, "File", "Edit"), 2);
+        // Пусто или один значок посередине: это соседние пункты меню.
+        assert_eq!(count(&page(&[]), "我", "好"), 2);
+        assert_eq!(count(&page(&[(42, 54)]), "我", "好"), 2);
     }
 
     #[test]
@@ -1368,7 +1436,8 @@ mod tests {
             line("and their long sleep", 400.0, 1.0),
         ];
         let plain = |_: &Line| [0; 3];
-        let got: Vec<String> = find(&lines, plain).into_iter().map(|b| b.text).collect();
+        let got = gather(&lines, plain, |_, _| false);
+        let got: Vec<String> = got.into_iter().map(|b| b.text).collect();
         assert_eq!(
             got,
             [
@@ -1405,7 +1474,7 @@ mod tests {
                 [200; 3]
             }
         };
-        let got = find(&lines, yellow);
+        let got = gather(&lines, yellow, |_, _| false);
         let texts: Vec<&str> = got.iter().map(|b| b.text.as_str()).collect();
         let first = "looking for two more players to visit the old tower";
         assert_eq!(texts[..2], [first, "The merchant has arrived"]);
@@ -1701,7 +1770,11 @@ mod tests {
             x += wide + pen.width(" ", 18, false) as f32;
             word
         });
-        let blocks = find(&[Line::of(words.collect()).unwrap()], |_| [0; 3]);
+        let blocks = gather(
+            &[Line::of(words.collect()).unwrap()],
+            |_| [0; 3],
+            |_, _| false,
+        );
         assert_eq!(blocks.len(), 1);
         let after = draw(&before, &[(blocks[0].clone(), Some(to.into()))]).unwrap();
         (before, after, rect(22, 17, 196, 46))
@@ -1758,7 +1831,7 @@ mod tests {
                 top: t,
                 bottom: b,
             };
-            find(&[Line::of(vec![w]).unwrap()], |_| [0; 3]).remove(0)
+            gather(&[Line::of(vec![w]).unwrap()], |_| [0; 3], |_, _| false).remove(0)
         };
         assert!(draw(&s, &[(block(5.0, 30.0, 5.0, 20.0), None)]).unwrap().px == s.px);
         // Место за краем снимка, пустое место и слишком длинный текст.

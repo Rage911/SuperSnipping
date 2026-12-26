@@ -213,7 +213,7 @@ impl Default for Config {
             translate_all: false,
             translate_in_place: false,
             live: false,
-            live_in_window: false,
+            live_in_window: true,
             on_top: false,
             target: "auto".into(),
             auto_download: true,
@@ -231,7 +231,7 @@ impl Default for Config {
 }
 
 /// Нынешний вид файла настроек.
-pub const LAYOUT: u32 = 1;
+pub const LAYOUT: u32 = 2;
 
 /// Начальные промпты на языке приложения: просят переводить на этот же язык.
 fn default_prompts(language: &str) -> Vec<Prompt> {
@@ -456,6 +456,10 @@ mod tests {
         let p = temp("older");
         std::fs::write(&p, r#"{"language": "ru", "autosave": true}"#).unwrap();
         assert!(matches!(Config::load(&p), Loaded::Ok(c) if c.exit_on_close && c.autosave));
+        // Живой перевод показывается в окне, пока не выбрали другое.
+        assert!(matches!(Config::load(&p), Loaded::Ok(c) if c.live_in_window));
+        std::fs::write(&p, r#"{"live_in_window": false}"#).unwrap();
+        assert!(matches!(Config::load(&p), Loaded::Ok(c) if !c.live_in_window));
     }
 
     #[test]

@@ -49,7 +49,8 @@ On a recording, an arrow can stick to a moving element. Here the tail stays in p
 
 - **Snip to clipboard.** Nothing to confirm: release the mouse button and paste.
 - **Offline translation** between ten languages. No key and no account: the model for a language is downloaded once, and after that the text never leaves your computer.
-- **Live translation** of an area of the screen, for example a game chat. It works offline, notices new messages by itself and handles several languages at once. The translation lies over the original or is shown in a window beside it.
+- **Mixed languages.** A snip or a chat can switch between languages, even within a line, for example Chinese with English words: every paragraph is translated from its own language.
+- **Live translation** of an area of the screen, for example a game chat. It works offline, notices new messages by itself and handles several languages at once. The translation is shown in a window beside the original or lies right over it.
 - **Translation right on the snip**: the text in the picture is replaced, so you can paste the translated picture.
 - **Translation with AI**, using your own API key: Claude, OpenRouter or any OpenAI-compatible service, including local ones such as LM Studio and Ollama. Text-only models work too. The prompts are yours to edit.
 - **Pinned area.** A frame stays on the screen, and one button translates only what is new in it.
@@ -69,14 +70,14 @@ Shortcuts, start with Windows and automatic saving are off until you turn them o
 - **Snip and translate** (**Translate** in the tray menu): the area you select is translated right away. When a snip is already open, **Translate** translates that snip and stays pressed: every new snip is translated too, in the same window. Press it again to stop.
 - The translation opens beside the snip. To have it open where you last left it, and in the same size, turn on **Open the translation window where I left it** in the settings.
 - The button with a letter and a character, next to **Translate**, puts the translation right on the snip, in place of the original text. It stays pressed for new snips too; press it again to bring the original back. It works offline, or through MyMemory if you chose it as the service.
-- **Pin area**: the frame stays on the screen, and the window of the area takes the place of the main one. With a snip open, the button pins the place where that snip was taken; to select another place, use **Pin area** in the tray menu. Move the frame by the tab on top, resize it by the edges. **Unpin** removes the frame and brings the main window back.
+- **Pin area**: the frame stays on the screen, and the window of the area takes the place of the main one. With a snip open, the button has a menu: select an area, or pin the place where that snip was taken. Move the frame by the tab on top, resize it by the edges. **Unpin** removes the frame and brings the main window back.
 - To keep the main window above the others, turn on **Keep the main window on top of other windows** in the settings.
 
 ### Live translation
 
 1. Press **Pin area** and drag over the text you want to follow, for example a game chat.
 2. Press **Live translation** in the window that opens. The program follows the area and translates new text by itself, usually in less than a second. The button stays pressed: the next area you pin is translated at once. Press it again to stop.
-3. The menu beside the button chooses where the translation goes: **Right over the original** or **In this window, next to the original**. The choice is remembered.
+3. The menu beside the button chooses where the translation goes: **In this window, next to the original** (the default) or **Right over the original**. The choice is remembered.
 
 When the translation lies over the original, the frame and the window hide about a second after the mouse leaves them and come back when you point at the area again. While you record, the red frame stays. Clicks go through the translation to the program below.
 

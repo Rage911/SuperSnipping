@@ -4,7 +4,7 @@ use crate::api::{self, Access, Event, Offer, Part, ask};
 use crate::config::{Config, Reader, Service};
 use crate::http::{Url, request};
 use crate::i18n::{T, t, tf};
-use crate::language::{Script, script, share};
+use crate::language::{Script, script};
 use crate::shot::Shot;
 use crate::{inplace, language, local, ocr};
 use fxtranslate::segment::{BasicSegmenter, Segmenter};
@@ -180,8 +180,8 @@ fn by_text(o: &Order, cancel: &AtomicBool, emit: Emit) -> Result<(), Stop> {
         return Ok(());
     }
     let to = o.cfg.target();
-    let (from, text) = match plan(&text, o.tag.as_deref(), to) {
-        Plan::Translate(from, parts) => (from, parts),
+    let text = match plan(&text, o.tag.as_deref(), to) {
+        Plan::Translate(parts) => parts,
         Plan::Unknown => return Err(unknown()),
         Plan::Same => {
             emit(Event::Text(text.join("\n")));
@@ -195,8 +195,8 @@ fn by_text(o: &Order, cancel: &AtomicBool, emit: Emit) -> Result<(), Stop> {
         e => emit(e),
     };
     match o.cfg.service {
-        Service::MyMemory => by_mymemory(&text, from, to, cancel, &mut emit),
-        _ => by_local(o, &text, from, to, cancel, &mut emit),
+        Service::MyMemory => by_mymemory(&text, to, cancel, &mut emit),
+        _ => by_local(o, &text, to, cancel, &mut emit),
     }
 }
 
@@ -232,14 +232,14 @@ fn place(o: &Order, cancel: &AtomicBool, status: &mut dyn FnMut(String)) -> Resu
         return Ok(Placed::Nothing(T::NoText));
     };
     status(t(T::Recognizing).into());
-    let blocks = inplace::find(&lines(shot, o)?, |l| inplace::tone(shot, l));
+    let blocks = inplace::find(&lines(shot, o)?, shot);
     let text: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
     if cancel.load(Relaxed) || text.iter().all(|p| script(p).is_none()) {
         return Ok(Placed::Nothing(T::NoText));
     }
     let to = o.cfg.target();
-    let (from, parts) = match plan(&text, o.tag.as_deref(), to) {
-        Plan::Translate(from, parts) => (from, parts),
+    let parts = match plan(&text, o.tag.as_deref(), to) {
+        Plan::Translate(parts) => parts,
         Plan::Unknown => return Err(unknown()),
         Plan::Same => return Ok(Placed::Nothing(T::SameLanguage)),
     };
@@ -253,16 +253,20 @@ fn place(o: &Order, cancel: &AtomicBool, status: &mut dyn FnMut(String)) -> Resu
         _ => {}
     };
     let r = match o.cfg.service {
-        Service::MyMemory => by_mymemory(&parts, from, to, cancel, &mut take),
-        _ => by_local(o, &parts, from, to, cancel, &mut take),
+        Service::MyMemory => by_mymemory(&parts, to, cancel, &mut take),
+        _ => by_local(o, &parts, to, cancel, &mut take),
     };
     if cancel.load(Relaxed) {
         return Ok(Placed::Nothing(T::NoText));
     }
     // Что успели перевести, показываем, даже если дальше не получилось.
-    let some = parts.iter().zip(&done).any(|(p, d)| p.1 && d.is_some());
+    let some = parts
+        .iter()
+        .zip(&done)
+        .any(|(p, d)| p.1.is_some() && d.is_some());
     match r {
-        Err(e) if !some => return Err(e),
+        // На снимке спросить о загрузке можно только вместо картинки.
+        Err(e) if !some || e.0 == Some(Offer::Download) => return Err(e),
         Err(Stop(_, why)) => short = Some(why),
         Ok(()) => {}
     }
@@ -273,7 +277,7 @@ fn place(o: &Order, cancel: &AtomicBool, status: &mut dyn FnMut(String)) -> Resu
     let ready: Vec<_> = ready
         .map(|((b, (_, wanted)), s)| {
             let s = s
-                .filter(|_| wanted)
+                .filter(|_| wanted.is_some())
                 .and_then(|s| inplace::worth(&b.text, &s));
             (b, s)
         })
@@ -286,73 +290,97 @@ fn place(o: &Order, cancel: &AtomicBool, status: &mut dyn FnMut(String)) -> Resu
         .map_err(|e| e.message().into())
 }
 
-/// Абзац и нужно ли его переводить.
-type Paragraph = (String, bool);
-
-/// Язык текста. Выбор человека важнее догадки.
-fn source(text: &[String], tag: Option<&str>) -> Option<&'static str> {
-    let own = tag.and_then(|t| {
-        let code = t.split('-').next().unwrap_or("");
-        crate::i18n::NAMES.iter().map(|n| n.0).find(|n| *n == code)
-    });
-    own.or_else(|| language::guess(&text.join("\n")))
-}
+/// Абзац и язык, с которого его нужно перевести; `None` оставляет абзац как есть.
+type Paragraph = (String, Option<&'static str>);
 
 #[derive(Debug, PartialEq)]
 enum Plan {
-    Translate(&'static str, Vec<Paragraph>),
+    Translate(Vec<Paragraph>),
     /// Весь текст уже на нужном языке.
     Same,
     Unknown,
 }
 
-/// Какая доля букв другого письма уже не случайна: одно имя в чужом тексте не в счёт.
-const NOTICED: f32 = 0.25;
-
-/// В латинском абзаце заметны иероглифы или кириллица: «Microsoft 账户», «Jennifer: 好的».
-fn alien(p: &str, home: Script) -> bool {
-    let other = [Script::Han, Script::Cyrillic];
-    home == Script::Latin && other.iter().any(|s| share(p, *s) >= NOTICED)
+/// Язык распознавания, если его выбрали вручную и мы его знаем.
+fn chosen(tag: Option<&str>) -> Option<&'static str> {
+    let code = tag?.split('-').next().unwrap_or("");
+    crate::i18n::NAMES.iter().map(|n| n.0).find(|n| *n == code)
 }
 
-/// Решает, с какого языка переводить и какие абзацы оставить как есть. В чате рядом бывают
-/// сообщения на разных языках: свои переводить не нужно, но и чужие терять нельзя.
+/// Решает, с какого языка переводить каждый абзац и какие оставить как есть. На снимке рядом
+/// бывают сообщения на разных языках. Одно короткое сообщение о языке говорит мало, поэтому
+/// смотрим сразу на все, что написаны одним письмом.
 fn plan(text: &[String], tag: Option<&str>, to: &'static str) -> Plan {
     let home = Script::of(to);
-    let Some(mut from) = source(text, tag) else {
+    let telling: Vec<String> = text.iter().map(|p| language::telling(p, to)).collect();
+    let scripts: Vec<Option<Script>> = telling.iter().map(|p| script(p)).collect();
+    let group = |s: Script| -> String {
+        let own = telling.iter().zip(&scripts).filter(|p| *p.1 == Some(s));
+        own.map(|p| p.0.as_str()).collect::<Vec<_>>().join("\n")
+    };
+    let Some(main) = script(&telling.join("\n")) else {
         return Plan::Unknown;
     };
-    if from == to {
-        let rest: Vec<String> = text
-            .iter()
-            .filter(|p| script(p).is_some_and(|s| s != home) || alien(p, home))
-            // Язык видно по чужим буквам, а не по латинскому имени рядом с ними.
-            .map(|p| match home {
-                Script::Latin => p.chars().filter(|c| *c as u32 >= 0x250).collect(),
-                _ => p.clone(),
-            })
-            .collect();
-        if rest.is_empty() {
-            return Plan::Same;
-        }
-        match language::guess(&rest.join("\n")) {
-            Some(other) => from = other,
-            None => return Plan::Unknown,
-        }
+    let own = chosen(tag);
+    if main == Script::Other && own.is_none() {
+        return Plan::Unknown;
     }
-    let keep = |p: &str| match script(p) {
-        None => true,
-        Some(s) if s != home || s == Script::of(from) => false,
-        Some(_) => Script::of(from) == Script::Latin || share(p, Script::of(from)) < NOTICED,
+    // Русский движок читает и английский текст, поэтому выбранный язык может к нему не подойти.
+    let fits = |l: &&str| Script::of(l) == main || *l != to && group(Script::of(l)).is_empty();
+    let of_main = own.filter(fits).or_else(|| language::guess(&group(main)));
+    let language = |s: Script| -> Option<&'static str> {
+        let text = group(s);
+        if s == main {
+            return of_main;
+        }
+        if let Some(l) = own.filter(|l| Script::of(l) == s) {
+            return Some(l);
+        }
+        match s {
+            Script::Other => None,
+            // Пара слов на своём письме ещё не повод переводить их с соседнего языка.
+            _ if s == home => language::sure(&text).or(Some(to)),
+            // Названия программ среди чужого текста: их модель оставит как есть.
+            Script::Latin if text.split_whitespace().count() < 4 => language::sure(&text)
+                .or(of_main.filter(|l| *l != to))
+                .or(Some("en")),
+            // Из названий и путей складывается что угодно, даже итальянский.
+            Script::Latin => language::sure(&text).or(Some("en")),
+            _ => language::guess(&text),
+        }
     };
-    let parts = text.iter().map(|p| (p.clone(), !keep(p))).collect();
-    Plan::Translate(from, parts)
+    // Английский не спутать с другими языками даже в одной фразе, а испанский с итальянским
+    // легко, поэтому отдельной фразе верим, только если один из двух языков английский.
+    let single = |p: &str, usual: &'static str| {
+        let long = p.split_whitespace().count() > 4 && Script::of(usual) == Script::Latin;
+        let own = language::sure(p).filter(|l| long && (*l == "en" || usual == "en"));
+        own.unwrap_or(usual)
+    };
+    let all = [Script::Latin, Script::Cyrillic, Script::Han, Script::Other];
+    let known = all.map(|s| scripts.contains(&Some(s)).then(|| language(s)).flatten());
+    let language = |(p, s): (&String, &Option<Script>)| {
+        let usual = known[all.iter().position(|a| Some(*a) == *s)?]?;
+        let free = own.is_none_or(|l| Script::of(l) != Script::Latin);
+        let from = match free && *s == Some(Script::Latin) {
+            true => single(p, usual),
+            false => usual,
+        };
+        (from != to).then_some(from)
+    };
+    let from = telling.iter().zip(&scripts).map(language);
+    let parts: Vec<Paragraph> = text.iter().cloned().zip(from).collect();
+    if parts.iter().any(|p| p.1.is_some()) {
+        Plan::Translate(parts)
+    } else if scripts.contains(&Some(Script::Other)) {
+        Plan::Unknown
+    } else {
+        Plan::Same
+    }
 }
 
 fn by_local(
     o: &Order,
     text: &[Paragraph],
-    from: &str,
     to: &str,
     cancel: &AtomicBool,
     emit: Emit,
@@ -361,14 +389,34 @@ fn by_local(
     if !local::supported() {
         return Err(other(t(T::ErrCpu).into()));
     }
-    let route = local::route(from, to).ok_or_else(unknown)?;
-    let missing = local::missing(&route);
-    if !missing.is_empty() {
-        let mb = local::megabytes(&missing);
-        if !o.approved && !o.cfg.auto_download {
-            let what = format!("{} → {}, {mb} {}", name(from), name(to), t(T::Megabytes));
-            return Err(Stop(Some(Offer::Download), tf(T::AskModel, &what)));
+    let mut routes: Vec<(&'static str, local::Route)> = Vec::new();
+    for from in text.iter().filter_map(|p| p.1) {
+        if !routes.iter().any(|r| r.0 == from) {
+            routes.push((from, local::route(from, to).ok_or_else(unknown)?));
         }
+    }
+    // С китайского и с английского на русский нужна одна и та же вторая модель.
+    let mut missing = local::Route::new();
+    let mut names: Vec<&str> = Vec::new();
+    for (from, route) in &routes {
+        let new = local::missing(route);
+        if !new.is_empty() {
+            names.push(name(from));
+        }
+        for m in new {
+            if !missing.iter().any(|h| std::ptr::eq(*h, m)) {
+                missing.push(m);
+            }
+        }
+    }
+    // Без одной модели остальные сообщения всё равно переводим.
+    let mut stop = None;
+    let mb = local::megabytes(&missing);
+    if !missing.is_empty() && !o.approved && !o.cfg.auto_download {
+        let names = names.join(", ");
+        let what = format!("{names} → {}, {mb} {}", name(to), t(T::Megabytes));
+        stop = Some(Stop(Some(Offer::Download), tf(T::AskModel, &what)));
+    } else if !missing.is_empty() {
         let mut progress = |p: u32| {
             emit(Event::Status(tf(
                 T::LoadingModel,
@@ -380,22 +428,36 @@ fn by_local(
             Ok(true) if cancel.load(Relaxed) => return Ok(()),
             Ok(true) => {}
             Ok(false) => return Ok(()),
-            Err(e) => return Err(other(format!("{}\n{e}", t(T::ErrModel)))),
+            Err(e) => stop = Some(other(format!("{}\n{e}", t(T::ErrModel)))),
         }
     }
+    routes.retain(|r| stop.is_none() || local::missing(&r.1).is_empty());
+    if routes.is_empty() {
+        return stop.map_or(Ok(()), Err);
+    }
     emit(Event::Status(t(T::Translating).into()));
-    let tr =
-        local::Translator::load(&route).map_err(|e| other(format!("{}\n{e}", t(T::ErrModel))))?;
-    for (i, (p, wanted)) in text.iter().enumerate() {
-        let s = match &o.task {
-            _ if !wanted => Some(p.clone()),
-            Task::Area(..) => tr.message(p, cancel),
-            _ => tr.translate(p, cancel),
+    let mut ready = Vec::new();
+    for (from, route) in routes {
+        let tr = local::Translator::load(&route);
+        ready.push((
+            from,
+            tr.map_err(|e| other(format!("{}\n{e}", t(T::ErrModel))))?,
+        ));
+    }
+    for (i, (p, from)) in text.iter().enumerate() {
+        let tr = ready.iter().find(|r| Some(r.0) == *from).map(|r| &r.1);
+        let s = match (tr, &o.task) {
+            (None, _) => Some(p.clone()),
+            (Some(tr), Task::Area(..)) => tr.message(p, cancel),
+            (Some(tr), _) => tr.translate(p, cancel),
         };
         let Some(s) = s else {
             return Ok(());
         };
         emit(Event::Part(i, s, true));
+    }
+    if let Some(stop) = stop {
+        return Err(stop);
     }
     emit(Event::Done(false));
     Ok(())
@@ -425,21 +487,15 @@ const PIECE: usize = 450;
 /// Больше за один раз не переводим: бесплатно сервис даёт 5000 знаков в день.
 const MOST: usize = 2500;
 
-fn by_mymemory(
-    text: &[Paragraph],
-    from: &str,
-    to: &str,
-    cancel: &AtomicBool,
-    emit: Emit,
-) -> Result<(), Stop> {
+fn by_mymemory(text: &[Paragraph], to: &str, cancel: &AtomicBool, emit: Emit) -> Result<(), Stop> {
     emit(Event::Status(t(T::Translating).into()));
     let mut left = MOST;
-    for (i, (p, wanted)) in text.iter().enumerate() {
+    for (i, (p, from)) in text.iter().enumerate() {
         let mut out = String::new();
-        if !wanted {
+        let Some(from) = from else {
             emit(Event::Part(i, p.clone(), true));
             continue;
-        }
+        };
         // Уже переведённое показываем, даже если дальше не получилось.
         let mut end = None;
         for piece in pieces(p, PIECE) {
@@ -611,59 +667,93 @@ mod tests {
         assert_eq!(pieces(&solid, PIECE).concat(), solid);
     }
 
+    /// С какого языка переводится каждый абзац; `-` значит, что он остаётся как есть.
+    fn from(text: &[&str], tag: Option<&str>, to: &'static str) -> String {
+        let text: Vec<String> = text.iter().map(|x| x.to_string()).collect();
+        match plan(&text, tag, to) {
+            Plan::Translate(parts) => {
+                assert!(parts.iter().map(|p| &p.0).eq(&text));
+                let all: Vec<&str> = parts.iter().map(|p| p.1.unwrap_or("-")).collect();
+                all.join(" ")
+            }
+            Plan::Same => "same".into(),
+            Plan::Unknown => "unknown".into(),
+        }
+    }
+
     #[test]
     fn chosen_language_beats_the_guess() {
-        let text = ["Hello, how are you?".to_string()];
-        assert_eq!(source(&text, None), Some("en"));
-        assert_eq!(source(&text, Some("ru")), Some("ru"));
-        assert_eq!(source(&text, Some("zh-Hans-CN")), Some("zh"));
-        assert_eq!(source(&text, Some("ja")), Some("en"));
+        let text = ["Hello, how are you?"];
+        assert_eq!(from(&text, None, "uk"), "en");
+        assert_eq!(from(&text, Some("de"), "uk"), "de");
+        assert_eq!(from(&text, Some("zh-Hans-CN"), "uk"), "zh");
+        assert_eq!(from(&text, Some("ja"), "uk"), "en");
     }
 
     #[test]
     fn mixed_chats_lose_nothing() {
-        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let mine = "Хорошо, тогда встретимся завтра у входа в девять утра";
         for theirs in ["John: ok, see you there", "Анна: ok, see you there"] {
-            let p = plan(&v(&[mine, theirs, "12:45"]), None, "ru");
-            let want = vec![
-                (mine.to_string(), false),
-                (theirs.to_string(), true),
-                ("12:45".to_string(), false),
-            ];
-            assert_eq!(p, Plan::Translate("en", want));
+            assert_eq!(from(&[mine, theirs, "12:45"], None, "ru"), "- en -");
         }
         // Английский в китайском чате, когда переводят на китайский.
-        let p = plan(
-            &v(&["大家好，明天的会议改到下午三点", "See you there"]),
-            None,
-            "zh",
-        );
-        assert!(matches!(p, Plan::Translate("en", v) if !v[0].1 && v[1].1));
-        assert_eq!(plan(&v(&[mine]), None, "ru"), Plan::Same);
+        let zh = "大家好，明天的会议改到下午三点";
+        assert_eq!(from(&[zh, "See you there tomorrow"], None, "zh"), "- en");
+        assert_eq!(from(&[mine], None, "ru"), "same");
         assert_eq!(
-            plan(&v(&[mine, "https://example.com/page"]), None, "ru"),
-            Plan::Same
+            from(&[mine, "https://example.com/page"], None, "ru"),
+            "same"
         );
-        assert_eq!(plan(&v(&[mine, "안녕하세요"]), None, "ru"), Plan::Unknown);
+        assert_eq!(from(&[mine, "안녕하세요"], None, "ru"), "unknown");
         // Длинное латинское имя не прячет ни иероглифы, ни кириллицу.
-        let p = plan(
-            &v(&["更新已经准备好了", "Microsoft 账户", "Windows"]),
-            None,
-            "en",
-        );
-        assert!(matches!(p, Plan::Translate("zh", v) if v[0].1 && v[1].1 && !v[2].1));
-        let p = plan(&v(&["DragonSlayer: 不行"]), None, "en");
-        assert!(matches!(p, Plan::Translate("zh", v) if v[0].1));
-        let p = plan(&v(&["Вход в Google Chrome"]), None, "en");
-        assert!(matches!(p, Plan::Translate("ru", v) if v[0].1));
-        assert_eq!(
-            plan(&v(&["Meeting with Анна tomorrow"]), None, "en"),
-            Plan::Same
-        );
+        let menu = ["更新已经准备好了", "Microsoft 账户", "Windows"];
+        assert_eq!(from(&menu, None, "en"), "zh zh -");
+        assert_eq!(from(&["DragonSlayer: 不行"], None, "en"), "zh");
+        assert_eq!(from(&["Вход в Google Chrome"], None, "en"), "ru");
+        assert_eq!(from(&["Meeting with Анна tomorrow"], None, "en"), "same");
         // Русский и украинский пишутся одинаково, поэтому переводится всё.
-        let p = plan(&v(&[mine]), None, "uk");
-        assert!(matches!(p, Plan::Translate("ru", v) if v[0].1));
+        assert_eq!(from(&[mine], None, "uk"), "ru");
+    }
+
+    #[test]
+    fn every_message_is_translated_from_its_language() {
+        let chat = [
+            "Tom: hey guys, anyone want to run the dungeon tonight?",
+            "小明: 我可以，不过我的 healer 装备还没有准备好",
+            "Tom: ok 没问题 see you there",
+            "Аня: подождите меня, я уже бегу",
+        ];
+        assert_eq!(from(&chat, None, "ru"), "en zh zh -");
+        assert_eq!(from(&chat, None, "uk"), "en zh zh ru");
+        assert_eq!(from(&chat, None, "en"), "- zh zh ru");
+        assert_eq!(from(&chat, None, "zh"), "en - en ru");
+        let chat = [
+            "[Party] [Anna]: does anyone sell a fishing rod?",
+            "[Party] [Pablo]: hola amigos, ya voy para la torre con ustedes",
+            "[Party] [Pablo]: esperen un poco, por favor, que no tengo mapa",
+        ];
+        assert_eq!(from(&chat, None, "ru"), "en es es");
+        assert_eq!(from(&chat, None, "en"), "- es es");
+        // Из названий программ в китайских настройках не складывается итальянский.
+        let page = [
+            "硬件加速已经打开",
+            "Intel Quick Sync",
+            "D:\\Video\\Cache",
+            "播放器设置",
+        ];
+        assert_eq!(from(&page, None, "ru"), "zh en en zh");
+        // Короткий ответ в русском чате тоже переводится.
+        let mine = "Анна: предлагаю встретиться завтра у входа в девять утра";
+        assert_eq!(from(&[mine, "Bob: thanks!"], None, "ru"), "- en");
+        // Русский движок читает и английский текст.
+        let hello = ["Hello, how are you today my friend?"];
+        assert_eq!(from(&hello, Some("ru"), "ru"), "en");
+        assert_eq!(from(&hello, Some("zh-Hans-CN"), "zh"), "en");
+        let word = ["Das Wort 你好 bedeutet Hallo und wird jeden Tag von Menschen benutzt"];
+        assert_eq!(from(&word, None, "en"), "de");
+        // Из-за названия программы английская модель не нужна.
+        let mine = "Хорошо, тогда встретимся завтра у входа в девять утра";
+        assert_eq!(from(&[mine, "Google Chrome"], None, "uk"), "ru ru");
     }
 
     fn reply(body: &'static str) -> (Result<Option<String>, Stop>, String) {

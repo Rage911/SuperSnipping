@@ -320,8 +320,11 @@ pub fn start() -> Result<()> {
 /// Переводит настройки прошлой версии на новый вид. Сервисом по умолчанию там был Claude, и без
 /// ключа он не работал: теперь на его месте перевод без интернета.
 fn newer(mut c: Config) -> Config {
-    if c.layout < LAYOUT {
-        c.layout = LAYOUT;
+    // В настройках 0.3.0 записан показ поверх оригинала и у тех, кто его не выбирал.
+    if c.layout < 2 {
+        c.live_in_window = true;
+    }
+    if c.layout < 1 {
         for s in Service::ALL {
             if let Some(e) = c.endpoint_mut(s) {
                 e.remember();
@@ -331,7 +334,23 @@ fn newer(mut c: Config) -> Config {
             c.service = Service::Local;
         }
     }
+    c.layout = LAYOUT;
     c
+}
+
+#[cfg(test)]
+#[test]
+fn older_settings_are_renewed_once() {
+    let saved = |layout| Config {
+        layout,
+        live_in_window: false,
+        service: Service::MyMemory,
+        ..Default::default()
+    };
+    let c = newer(saved(1));
+    assert!(c.live_in_window && c.layout == LAYOUT && c.service == Service::MyMemory);
+    // Выбранное после обновления остаётся.
+    assert!(!newer(saved(LAYOUT)).live_in_window);
 }
 
 // ---- Трей ----
@@ -428,7 +447,7 @@ fn tray_menu(x: i32, y: i32) {
 }
 
 /// Даёт меню и всплывающим окнам трея погаснуть, чтобы они не попали на снимок.
-fn start_soon(mode: Mode) {
+pub fn start_soon(mode: Mode) {
     let a = app();
     a.pending.set(mode);
     unsafe {

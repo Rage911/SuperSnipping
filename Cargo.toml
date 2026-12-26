@@ -1,6 +1,6 @@
 [package]
 name = "supersnipping"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "A light snipping tool for Windows: snips to the clipboard, translation offline or with AI, live translation of a screen area, drawing, MP4 and GIF recording"
 license = "MIT"

@@ -577,12 +577,12 @@ impl Panel {
         c.live.near.set((true, Instant::now()));
     }
 
-    /// Меню: поверх оригинала или в этом окне.
+    /// Меню: в этом окне или поверх оригинала.
     fn choose_where(&self) {
         let own = app::cfg().live_in_window;
         let items = [
-            (1, t(T::LiveOver).to_string(), !own),
             (2, t(T::LiveInWindow).to_string(), own),
+            (1, t(T::LiveOver).to_string(), !own),
         ];
         let at = self.strip.below(self.hwnd.get(), LIVE_WHERE);
         let own = match popup(self.hwnd.get(), at, &items) {

@@ -831,6 +831,7 @@ impl Mind {
 
     /// Язык сообщения и можно ли на это положиться.
     fn language(&mut self, text: &str) -> (&'static str, bool) {
+        let text = &language::telling(text, self.cfg.target());
         if let Some(l) = language::sure(text) {
             *self.seen.entry(l).or_default() += 1;
             return (l, true);
@@ -893,13 +894,20 @@ impl Mind {
         shot: &Shot,
         stop: &AtomicBool,
     ) -> Result<(Texts, Vec<&'static str>), String> {
-        let lines = match ocr::read_rows(shot) {
+        let lines = match ocr::read(shot, None) {
             Ok(Some(l)) => l,
             Ok(None) => return Err(t(T::ErrNoOcr).into()),
             Err(e) => return Err(format!("{}\n{}", t(T::ErrOcr), e.message())),
         };
         let mut need = Vec::new();
-        let texts = inplace::find(&lines, |l| inplace::tone(shot, l))
+        let found = inplace::find(&lines, shot);
+        // По первой короткой фразе языка не узнать, поэтому сначала смотрим на все.
+        if self.seen.is_empty() {
+            for b in &found {
+                self.language(&b.text);
+            }
+        }
+        let texts = found
             .into_iter()
             .map(|b| {
                 let to = match self.say(&b.text, stop) {

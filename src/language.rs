@@ -150,6 +150,27 @@ pub fn share(text: &str, script: Script) -> f32 {
     own as f32 / all.max(1) as f32
 }
 
+/// Та часть текста, по которой видно, с какого языка его переводить на `to`. Обычно это весь
+/// текст, но и в латинском бывают заметны чужие слова: «Microsoft 账户», «Вход в Google Chrome».
+/// Китайская модель понимает и английские слова, а английская иероглифы только портит.
+pub fn telling(text: &str, to: &str) -> String {
+    let han = |c: &char| matches!(*c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0x20000..=0x2ffff);
+    let home = Script::of(to);
+    // Одно русское имя в чужом тексте не в счёт.
+    let mixed = home != Script::Han && text.chars().filter(han).count() > 1
+        || home == Script::Latin && share(text, Script::Cyrillic) >= 0.25;
+    let foreign = |l| l != "en";
+    if script(text) != Some(Script::Latin)
+        || !mixed
+        // Немецкую фразу с парой иероглифов китайская модель оставила бы немецкой.
+        || sure(&text.replace(|c| han(&c), "")).is_some_and(foreign)
+    {
+        return text.into();
+    }
+    let own = |c: &char| *c as u32 >= 0x250 || c.is_whitespace();
+    text.chars().filter(own).collect()
+}
+
 /// Код языка или `None`, если букв нет или письменность незнакома.
 pub fn guess(text: &str) -> Option<&'static str> {
     let text = &without_links(text);

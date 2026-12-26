@@ -347,7 +347,9 @@ impl Translator {
                 out.push(now);
                 continue;
             }
-            for e in &self.engines {
+            // Английское предложение рядом с китайским китайской модели не нужно.
+            let english = self.from == "zh" && !now.contains(|c| c as u32 >= 0x2e80);
+            for e in self.engines.iter().skip(english as usize) {
                 if cancel.load(Relaxed) {
                     return None;
                 }
@@ -377,7 +379,9 @@ pub fn heading(text: &str) -> Option<(&str, &str)> {
 fn speaker(text: &str) -> Option<(&str, &str)> {
     // Это не имена, а подписи: их нужно перевести вместе с остальным.
     const LABELS: &str = "时间 日期 地点 地址 注意 提示 说明 电话 价格 姓名 名称 数量 备注 主题 标题 \
-                          内容 原因 状态 设置 例如 问题 答案 链接 公告 通知 营业时间 开放时间";
+                          内容 原因 状态 设置 例如 问题 答案 链接 公告 通知 营业时间 开放时间 \
+                          开发商 发行商 发行日期 支持的语言 版本 大小 类型 语言 评分 生日 作者 \
+                          颜色 系统更新 许可证 错误代码 余额 联系人 截止日期 检票口";
     let (name, words) = text.split_once(['：', ':'])?;
     let (name, words) = (name.trim(), words.trim());
     let han = name.chars().any(|c| c as u32 >= 0x2e80);
