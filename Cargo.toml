@@ -1,8 +1,8 @@
 [package]
 name = "supersnipping"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "A light snipping tool for Windows: snips to the clipboard, translation offline or with AI, pinned area, drawing, MP4 and GIF recording"
+description = "A light snipping tool for Windows: snips to the clipboard, translation offline or with AI, live translation of a screen area, drawing, MP4 and GIF recording"
 license = "MIT"
 repository = "https://github.com/Rage911/SuperSnipping"
 publish = false

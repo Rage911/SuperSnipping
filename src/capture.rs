@@ -89,6 +89,14 @@ pub fn grab(r: &RECT) -> Result<Canvas> {
     Ok(c)
 }
 
+/// Кадр для живого перевода: без курсора и без запасного способа, который занял бы видеокарту.
+pub fn grab_quick(r: &RECT) -> Result<Shot> {
+    let c = Canvas::new(rw(r), rh(r))?;
+    blit_screen(&c, r)?;
+    Ok(c.crop(&rect(0, 0, c.w, c.h))
+        .expect("canvas is never empty"))
+}
+
 pub fn grab_shot(r: &RECT) -> Result<Shot> {
     let c = grab(r)?;
     Ok(c.crop(&rect(0, 0, c.w, c.h))

@@ -167,6 +167,13 @@ pub struct Config {
     pub service: Service,
     /// Кнопка «Перевести» зажата: переводится каждый новый снимок.
     pub translate_all: bool,
+    /// Кнопка перевода на снимке зажата: текст каждого нового снимка заменяется переводом.
+    pub translate_in_place: bool,
+    /// Закреплённая область переводится сама, а перевод показывается в её окне, а не поверх чата.
+    pub live: bool,
+    pub live_in_window: bool,
+    /// Главное окно не прячется за другими.
+    pub on_top: bool,
     /// Язык перевода для сервисов без промпта; `auto` значит «как у приложения».
     pub target: String,
     /// Загружать модели перевода, не спрашивая.
@@ -204,6 +211,10 @@ impl Default for Config {
             format: Format::Webp,
             service: Service::Local,
             translate_all: false,
+            translate_in_place: false,
+            live: false,
+            live_in_window: false,
+            on_top: false,
             target: "auto".into(),
             auto_download: true,
             claude: Endpoint {

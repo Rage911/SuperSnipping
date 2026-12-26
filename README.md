@@ -1,6 +1,6 @@
 # SuperSnipping
 
-A light snipping tool for Windows 10 and 11. Select an area and the screenshot is already in the clipboard. It also translates screenshots, offline or with AI, watches a pinned area of the screen, draws on snips and records MP4 and GIF. One small exe, no installation.
+A light snipping tool for Windows 10 and 11. Select an area and the screenshot is already in the clipboard. It also translates screenshots (offline or with AI), gives a live translation of a part of the screen such as a game chat, lets you draw on snips, and records MP4 and GIF. One small exe, no installation.
 
 ![The main window: a snip with a neon arrow and an oval drawn on it](docs/main.png)
 
@@ -10,11 +10,23 @@ Get `SuperSnipping.exe` from the [latest release](https://github.com/Rage911/Sup
 
 ## Screenshots
 
-Offline translation of a snip, here from Chinese:
+Live translation over a chat. The messages are in Spanish, German, Russian and Chinese; each one is translated by itself, and the names stay as they are:
+
+![A chat in four languages turns into English, and new messages are translated as they arrive](docs/live.gif)
+
+The same in the window of the pinned area, with the original left as it is:
+
+![A frame around a chat in four languages and a window with the same chat in English](docs/live.png)
+
+Translation right on the snip:
+
+![A notice in Chinese and the main window, where the same notice is in English](docs/inplace.png)
+
+Translation in a separate window:
 
 ![A notice in Chinese and the translation window beside it](docs/translate.png)
 
-A pinned area over a chat: each press of **Translate** adds only the new messages.
+A pinned area without live translation: each press of **Translate** adds only the new messages.
 
 ![A frame around a chat and a window with the translated messages](docs/area.png)
 
@@ -37,8 +49,10 @@ On a recording, an arrow can stick to a moving element. Here the tail stays in p
 
 - **Snip to clipboard.** Nothing to confirm: release the mouse button and paste.
 - **Offline translation** between ten languages. No key and no account: the model for a language is downloaded once, and after that the text never leaves your computer.
+- **Live translation** of an area of the screen, for example a game chat. It works offline, notices new messages by itself and handles several languages at once. The translation lies over the original or is shown in a window beside it.
+- **Translation right on the snip**: the text in the picture is replaced, so you can paste the translated picture.
 - **Translation with AI**, using your own API key: Claude, OpenRouter or any OpenAI-compatible service, including local ones such as LM Studio and Ollama. Text-only models work too. The prompts are yours to edit.
-- **Pinned area.** A frame stays on the screen, for example over a chat, and one button translates only what is new in it.
+- **Pinned area.** A frame stays on the screen, and one button translates only what is new in it.
 - **Drawing.** Arrow, rectangle, oval, pen and highlighter in any color. All except the highlighter can have a neon glow.
 - **Animated drawings.** Lines can draw themselves or flicker; the result is a GIF, copied to the clipboard as soon as it is ready.
 - **Screen recording** to MP4 or GIF. You can draw on top of a recording, and arrows can stick to a moving element.
@@ -54,7 +68,27 @@ Shortcuts, start with Windows and automatic saving are off until you turn them o
 - **New** (`Ctrl+N`): drag over an area. `Enter` takes the full screen, `Esc` or the right mouse button cancels.
 - **Snip and translate** (**Translate** in the tray menu): the area you select is translated right away. When a snip is already open, **Translate** translates that snip and stays pressed: every new snip is translated too, in the same window. Press it again to stop.
 - The translation opens beside the snip. To have it open where you last left it, and in the same size, turn on **Open the translation window where I left it** in the settings.
-- **Pin area**: the frame stays on the screen. Move it by the tab on top, resize it by the edges. **Unpin** removes the frame and brings the main window back.
+- The button with a letter and a character, next to **Translate**, puts the translation right on the snip, in place of the original text. It stays pressed for new snips too; press it again to bring the original back. It works offline, or through MyMemory if you chose it as the service.
+- **Pin area**: the frame stays on the screen, and the window of the area takes the place of the main one. With a snip open, the button pins the place where that snip was taken; to select another place, use **Pin area** in the tray menu. Move the frame by the tab on top, resize it by the edges. **Unpin** removes the frame and brings the main window back.
+- To keep the main window above the others, turn on **Keep the main window on top of other windows** in the settings.
+
+### Live translation
+
+1. Press **Pin area** and drag over the text you want to follow, for example a game chat.
+2. Press **Live translation** in the window that opens. The program follows the area and translates new text by itself, usually in less than a second. The button stays pressed: the next area you pin is translated at once. Press it again to stop.
+3. The menu beside the button chooses where the translation goes: **Right over the original** or **In this window, next to the original**. The choice is remembered.
+
+When the translation lies over the original, the frame and the window hide about a second after the mouse leaves them and come back when you point at the area again. While you record, the red frame stays. Clicks go through the translation to the program below.
+
+The camera button in the window of the area copies it with the translation, and recordings of the area include the translation too. Ordinary snips and other recording or streaming programs show the original.
+
+Good to know:
+
+- Run the game in a window or in borderless mode. In exclusive full screen the translation may stay hidden.
+- Showing the translation over the original needs Windows 10 version 2004 or later.
+- Text is read by Windows, so only the languages added to Windows are recognized. Text on a dark, even background is read best; outlined letters over bright scenery are often misread.
+- It always uses the offline models and never an online service.
+- The program only looks at the screen. It does not touch the game or its memory, but check the rules of your game if you are not sure that such tools are allowed.
 
 ### Drawing
 
@@ -88,7 +122,7 @@ GIF recordings are limited to 60 seconds and 10 MB by default. A GIF that is too
 
 Nothing needs to be set up: the first translation downloads the offline model it needs (13 to 35 MB for each language) and works without the internet from then on. Languages: English, Ukrainian, Russian, German, Spanish, French, Italian, Polish, Portuguese and Chinese. A pair without English goes through English, so it needs two models. Everyday text comes out well; slang, names and long sentences are better left to an AI service.
 
-Offline translation needs a processor with AVX2: most Intel Core since 2013 and AMD Ryzen have it, many Celeron, Pentium and Atom models do not. On others choose another service.
+Offline translation needs a processor with AVX2: most Intel Core since 2013 and AMD Ryzen have it, many Celeron, Pentium and Atom models do not. On others choose another service. Live translation does not work there, and translation right on the snip works only through MyMemory.
 
 If you would rather confirm each download, clear **Download translation models without asking** in the settings. The same page shows the downloaded models and deletes them.
 
@@ -107,7 +141,8 @@ Offline translation, MyMemory and text-only models depend on the text recognitio
 ## Privacy
 
 - With offline translation nothing leaves your computer. The models are downloaded from this repository.
-- With any other service, a snip or its text is sent only when you ask for a translation, press **Recognize with AI** or take a snip while **Translate** is pressed, to the service you chose and nowhere else. MyMemory may store the text it receives.
+- Live translation always works offline.
+- With any other service, a snip or its text is sent only when you ask for a translation, press **Recognize with AI** or take a snip while one of the translation buttons is pressed, to the service you chose and nowhere else. MyMemory may store the text it receives.
 - **Copy text** works on your computer with the recognition languages installed in Windows.
 - API keys are kept in Windows Credential Manager, never in the settings file.
 - Recordings and GIFs made for the clipboard are kept in `%TEMP%\SuperSnipping`. Files older than a day are deleted when the program starts.

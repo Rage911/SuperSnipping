@@ -625,7 +625,8 @@ pub fn text_width(s: &str, font: HFONT) -> i32 {
     size.cx
 }
 
-fn make_font(face: &str, height: i32, weight: i32) -> HFONT {
+/// Шрифт заданного кегля в точках. Удаляет его тот, кто создал.
+pub fn make_font(face: &str, height: i32, weight: i32) -> HFONT {
     let mut lf = LOGFONTW {
         lfHeight: -height,
         lfWeight: weight,

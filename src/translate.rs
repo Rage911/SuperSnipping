@@ -6,7 +6,7 @@ use crate::http::{Url, request};
 use crate::i18n::{T, t, tf};
 use crate::language::{Script, script, share};
 use crate::shot::Shot;
-use crate::{language, local, ocr};
+use crate::{inplace, language, local, ocr};
 use fxtranslate::segment::{BasicSegmenter, Segmenter};
 use serde_json::Value;
 use std::sync::Arc;
@@ -189,10 +189,101 @@ fn by_text(o: &Order, cancel: &AtomicBool, emit: Emit) -> Result<(), Stop> {
             return Ok(());
         }
     };
+    let mut emit = |e| match e {
+        Event::Part(0, s, _) => emit(Event::Text(s)),
+        Event::Part(_, s, _) => emit(Event::Text(format!("\n{s}"))),
+        e => emit(e),
+    };
     match o.cfg.service {
-        Service::MyMemory => by_mymemory(&text, from, to, cancel, emit),
-        _ => by_local(o, &text, from, to, cancel, emit),
+        Service::MyMemory => by_mymemory(&text, from, to, cancel, &mut emit),
+        _ => by_local(o, &text, from, to, cancel, &mut emit),
     }
+}
+
+// ---- Перевод прямо на снимке ----
+
+/// Чем закончился перевод прямо на снимке.
+pub enum Placed {
+    /// Готовый снимок и что пошло не так, если переведено не всё.
+    Picture(Shot, Option<String>),
+    /// Заменять нечего: текста нет или он уже на нужном языке.
+    Nothing(T),
+    /// Нужно согласие на загрузку модели.
+    Ask(String),
+    Fail(String),
+}
+
+/// Заменяет текст на снимке переводом. `None` после отмены. Модели AI не говорят, где на снимке
+/// какой текст, поэтому вместо них переводит модель на этом компьютере.
+pub fn in_place(o: &Order, cancel: &AtomicBool, status: &mut dyn FnMut(String)) -> Option<Placed> {
+    let r = place(o, cancel, status);
+    if cancel.load(Relaxed) {
+        return None;
+    }
+    Some(match r {
+        Ok(p) => p,
+        Err(Stop(Some(Offer::Download), why)) => Placed::Ask(why),
+        Err(Stop(_, why)) => Placed::Fail(why),
+    })
+}
+
+fn place(o: &Order, cancel: &AtomicBool, status: &mut dyn FnMut(String)) -> Result<Placed, Stop> {
+    let Task::Snip(shot) = &o.task else {
+        return Ok(Placed::Nothing(T::NoText));
+    };
+    status(t(T::Recognizing).into());
+    let blocks = inplace::find(&lines(shot, o)?, |l| inplace::tone(shot, l));
+    let text: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
+    if cancel.load(Relaxed) || text.iter().all(|p| script(p).is_none()) {
+        return Ok(Placed::Nothing(T::NoText));
+    }
+    let to = o.cfg.target();
+    let (from, parts) = match plan(&text, o.tag.as_deref(), to) {
+        Plan::Translate(from, parts) => (from, parts),
+        Plan::Unknown => return Err(unknown()),
+        Plan::Same => return Ok(Placed::Nothing(T::SameLanguage)),
+    };
+    let mut done: Vec<Option<String>> = vec![None; blocks.len()];
+    let mut short = None;
+    let mut take = |e| match e {
+        // Начало перевода вместо целого абзаца стёрло бы остальной текст.
+        Event::Part(i, s, true) => done[i] = Some(s),
+        Event::Done(true) => short = Some(t(T::Truncated).to_string()),
+        Event::Status(s) => status(s),
+        _ => {}
+    };
+    let r = match o.cfg.service {
+        Service::MyMemory => by_mymemory(&parts, from, to, cancel, &mut take),
+        _ => by_local(o, &parts, from, to, cancel, &mut take),
+    };
+    if cancel.load(Relaxed) {
+        return Ok(Placed::Nothing(T::NoText));
+    }
+    // Что успели перевести, показываем, даже если дальше не получилось.
+    let some = parts.iter().zip(&done).any(|(p, d)| p.1 && d.is_some());
+    match r {
+        Err(e) if !some => return Err(e),
+        Err(Stop(_, why)) => short = Some(why),
+        Ok(()) => {}
+    }
+    if !some && let Some(why) = short {
+        return Ok(Placed::Fail(why));
+    }
+    let ready = blocks.into_iter().zip(parts).zip(done);
+    let ready: Vec<_> = ready
+        .map(|((b, (_, wanted)), s)| {
+            let s = s
+                .filter(|_| wanted)
+                .and_then(|s| inplace::worth(&b.text, &s));
+            (b, s)
+        })
+        .collect();
+    if ready.iter().all(|r| r.1.is_none()) {
+        return Ok(Placed::Nothing(T::SameLanguage));
+    }
+    inplace::draw(shot, &ready)
+        .map(|s| Placed::Picture(s, short))
+        .map_err(|e| e.message().into())
 }
 
 /// Абзац и нужно ли его переводить.
@@ -304,7 +395,7 @@ fn by_local(
         let Some(s) = s else {
             return Ok(());
         };
-        emit(Event::Text(if i == 0 { s } else { format!("\n{s}") }));
+        emit(Event::Part(i, s, true));
     }
     emit(Event::Done(false));
     Ok(())
@@ -346,11 +437,7 @@ fn by_mymemory(
     for (i, (p, wanted)) in text.iter().enumerate() {
         let mut out = String::new();
         if !wanted {
-            emit(Event::Text(if i == 0 {
-                p.clone()
-            } else {
-                format!("\n{p}")
-            }));
+            emit(Event::Part(i, p.clone(), true));
             continue;
         }
         // Уже переведённое показываем, даже если дальше не получилось.
@@ -377,7 +464,7 @@ fn by_mymemory(
             }
         }
         if !out.is_empty() {
-            emit(Event::Text(if i == 0 { out } else { format!("\n{out}") }));
+            emit(Event::Part(i, out, end.is_none()));
         }
         match end {
             None => {}

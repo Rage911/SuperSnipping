@@ -22,6 +22,8 @@ pub enum Part {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Text(String),
+    /// Перевод абзаца с таким номером, от переводчиков текста. `false`, если он не до конца.
+    Part(usize, String, bool),
     /// Модель отказалась на полпути: показанный текст недействителен.
     Discard,
     /// `true`, если ответ обрезан по длине.

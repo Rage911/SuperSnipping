@@ -3,10 +3,12 @@
 use crate::shot::Shot;
 use crate::util::w;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardOwner, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
@@ -15,11 +17,22 @@ use windows::core::{Result, w as wide};
 
 struct Open;
 
+/// Сколько раз содержимое меняла сама программа.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// Отметка о том, что сейчас в буфере обмена. Она меняется, когда программа кладёт туда новое,
+/// и пропадает, когда это делает другая программа.
+pub fn stamp(owner: HWND) -> Option<u32> {
+    let ours = unsafe { GetClipboardOwner() }.is_ok_and(|h| h == owner);
+    ours.then(|| CHANGES.load(Relaxed))
+}
+
 impl Open {
     /// Открывает буфер обмена и очищает его.
     fn new(owner: HWND) -> Result<Open> {
         let open = Open::more(owner)?;
         unsafe { EmptyClipboard()? };
+        CHANGES.fetch_add(1, Relaxed);
         Ok(open)
     }
 

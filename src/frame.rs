@@ -61,6 +61,11 @@ impl Frame {
         r
     }
 
+    /// Всё, что занимает рамка вместе с ручкой.
+    pub fn bounds(&self) -> RECT {
+        win::window_rect(self.hwnd.get())
+    }
+
     /// Прямоугольник экрана внутри рамки.
     pub fn area(&self) -> RECT {
         let mut r = win::window_rect(self.hwnd.get());
@@ -71,6 +76,15 @@ impl Frame {
     pub fn set_recording(&self, on: bool) {
         self.recording.set(on);
         win::repaint(self.hwnd.get());
+    }
+
+    pub fn show(&self, on: bool) {
+        unsafe {
+            let _ = ShowWindow(
+                self.hwnd.get(),
+                if on { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+        }
     }
 
     pub fn raise(&self) {

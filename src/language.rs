@@ -51,7 +51,7 @@ const WORDS: [(&str, &str); 7] = [
 const BUTTONS: [(&str, &str); 7] = [
     (
         "en",
-        "open save cancel edit close send folder settings search delete browser",
+        "open save cancel edit close send folder settings search delete browser recycle bin",
     ),
     (
         "de",
@@ -155,13 +155,59 @@ pub fn guess(text: &str) -> Option<&'static str> {
     let text = &without_links(text);
     match script(text)? {
         Script::Han => Some("zh"),
-        Script::Cyrillic => Some(slavic(text)),
-        Script::Latin => Some(roman(text)),
+        Script::Cyrillic => Some(slavic(text).0),
+        Script::Latin => Some(roman(text, &[]).0),
         Script::Other => None,
     }
 }
 
-fn slavic(text: &str) -> &'static str {
+/// Большую «I» и маленькую «l» во многих шрифтах не различить. В романских языках в середине
+/// слова и перед гласной внутри предложения стоит почти всегда «l»: «eI mercader ha Ilegado».
+/// В английском и немецком это правило портило бы «LinkedIn», «Iowa» и «KollegInnen».
+pub fn fix_letters(text: &str, language: &str) -> String {
+    if !["es", "it", "pt", "fr"].contains(&language) {
+        return text.to_string();
+    }
+    let v: Vec<char> = text.chars().collect();
+    let small = |i: usize| {
+        v.get(i)
+            .is_some_and(|c| c.is_lowercase() && (*c as u32) < 0x250)
+    };
+    // Слово в начале текста или предложения пишется с большой буквы и само.
+    let inner = |i: usize| {
+        let before = v[..i].iter().rev().find(|c| !c.is_whitespace());
+        i > 0 && v[i - 1].is_whitespace() && before.is_some_and(|c| c.is_lowercase() || *c == ',')
+    };
+    let fix = |(i, c): (usize, &char)| {
+        let next = v.get(i + 1).copied().unwrap_or(' ');
+        // «LinkedIn» и «Napoléon Ier» написаны верно.
+        let first = next == 'e' && v.get(i + 2) == Some(&'r');
+        let wrong = *c == 'I'
+            && (i > 0 && small(i - 1) && !next.is_uppercase() && next != 'n'
+                || inner(i) && small(i + 1) && "aeiouáéíóúl".contains(next) && !first);
+        if wrong { 'l' } else { *c }
+    };
+    v.iter().enumerate().map(fix).collect()
+}
+
+/// Язык короткой реплики, если его можно назвать уверенно. По «ок» или «gg» его не узнать,
+/// а ошибка стоила бы загрузки ненужной модели.
+pub fn sure(text: &str) -> Option<&'static str> {
+    let text = &without_links(text);
+    match script(text)? {
+        Script::Cyrillic => Some(slavic(text)).filter(|s| s.1).map(|s| s.0),
+        Script::Latin => {
+            // Для обычного снимка эти слова слишком коротки: «Sign in» стал бы немецким.
+            let (code, lead) = roman(text, &[("de", "in bin da"), ("it", "in")]);
+            let words = text.split_whitespace().count();
+            (lead >= 1.0 && words > 1).then_some(code)
+        }
+        _ => guess(text),
+    }
+}
+
+/// Русский или украинский и видно ли это по самому тексту.
+fn slavic(text: &str) -> (&'static str, bool) {
     let has = |set: &str| {
         text.chars()
             .flat_map(char::to_lowercase)
@@ -177,7 +223,7 @@ fn slavic(text: &str) -> &'static str {
         .count();
     let (uk, ru) = (has("іїєґ") + latin_i, has("ыэъё"));
     if uk != ru {
-        return if uk > ru { "uk" } else { "ru" };
+        return (if uk > ru { "uk" } else { "ru" }, true);
     }
     // Особых букв не нашлось: решают слова, их окончания и Windows.
     let lower = text.to_lowercase();
@@ -208,13 +254,14 @@ fn slavic(text: &str) -> &'static str {
         &["лось", "ть", "ние", "ния", "ский", "ая", "ое"],
     );
     match uk.cmp(&ru) {
-        std::cmp::Ordering::Greater => "uk",
-        std::cmp::Ordering::Less => "ru",
-        std::cmp::Ordering::Equal => by_windows(text, &["ru", "uk"]).unwrap_or("ru"),
+        std::cmp::Ordering::Greater => ("uk", true),
+        std::cmp::Ordering::Less => ("ru", true),
+        std::cmp::Ordering::Equal => (by_windows(text, &["ru", "uk"]).unwrap_or("ru"), false),
     }
 }
 
-fn roman(text: &str) -> &'static str {
+/// Самый похожий язык и насколько он опередил следующий.
+fn roman(text: &str, more: &[(&str, &str)]) -> (&'static str, f32) {
     let lower = text.to_lowercase();
     let mut score = [0.0f32; LATIN.len()];
     let at = |code: &str| LATIN.iter().position(|l| *l == code).unwrap_or(0);
@@ -224,7 +271,7 @@ fn roman(text: &str) -> &'static str {
         .filter(|w| !w.is_empty())
     {
         words += 1;
-        for (code, list) in WORDS.into_iter().chain(BUTTONS) {
+        for (code, list) in WORDS.iter().chain(&BUTTONS).chain(more).copied() {
             if list.split(' ').any(|x| x == w) {
                 score[at(code)] += 1.0;
             }
@@ -255,7 +302,9 @@ fn roman(text: &str) -> &'static str {
             best = i;
         }
     }
-    LATIN[best]
+    let rest = (0..LATIN.len()).filter(|i| *i != best);
+    let second = rest.map(|i| score[i]).fold(0.0, f32::max);
+    (LATIN[best], score[best] - second)
 }
 
 /// Спрашивает службу Windows. Она отвечает списком кодов, самый вероятный первым.
@@ -305,6 +354,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn confused_letters_are_fixed() {
+        for (from, to) in [
+            (
+                "eI mercader ha Ilegado a Ia ciudad",
+                "el mercader ha llegado a la ciudad",
+            ),
+            ("estän Iejos y hay amenazas", "estän lejos y hay amenazas"),
+            (
+                "la época de Napoléon Ier en LinkedIn",
+                "la época de Napoléon Ier en LinkedIn",
+            ),
+            (
+                "If I am late, I will call. Is it ok?",
+                "If I am late, I will call. Is it ok?",
+            ),
+            ("Ich komme, wenn Ich kann", "Ich komme, wenn Ich kann"),
+            (
+                "WiFi, iPhone, MIT, IDE and AI",
+                "WiFi, iPhone, MIT, IDE and AI",
+            ),
+            ("Ilegado", "Ilegado"),
+            ("Привет, I", "Привет, I"),
+        ] {
+            assert_eq!(fix_letters(from, "es"), to);
+        }
+    }
+
+    #[test]
+    fn short_phrases_are_not_guessed() {
+        for s in ["gg", "ok", "gg wp", "Lunaria", "12:45", "Продам золото"] {
+            assert_eq!(sure(s), None, "{s}");
+        }
+        for (want, s) in [
+            ("es", "Buscamos un sanador para la torre"),
+            ("de", "Ich bin in zehn Minuten da"),
+            ("en", "We are looking for a healer"),
+            ("ru", "Возьмите меня с собой, пожалуйста"),
+            ("uk", "Хтось іде у вежу?"),
+            ("zh", "我在城门口等大家"),
+        ] {
+            assert_eq!(sure(s), Some(want), "{s}");
+        }
+    }
+
+    #[test]
     fn languages_are_told_apart() {
         for (want, text) in [
             (
@@ -317,6 +411,9 @@ mod tests {
             ("en", "As soon as possible"),
             ("en", "Yes, I do"),
             ("en", "Open file"),
+            ("en", "Sign in"),
+            ("en", "Log in"),
+            ("en", "Recycle Bin"),
             ("de", "Einstellungen öffnen"),
             ("fr", "Ouvrir le dossier"),
             ("pl", "Zapisz plik"),

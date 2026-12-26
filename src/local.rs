@@ -113,6 +113,10 @@ impl Model {
 }
 
 fn root() -> PathBuf {
+    #[cfg(test)]
+    if let Ok(p) = std::env::var("SUPERSNIPPING_TEST_LIVE") {
+        return p.into();
+    }
     crate::config::data_dir().join("models")
 }
 
@@ -302,7 +306,7 @@ impl Translator {
         Translator::load_from(&root(), route)
     }
 
-    fn load_from(root: &Path, route: &Route) -> Result<Translator, String> {
+    pub fn load_from(root: &Path, route: &Route) -> Result<Translator, String> {
         let mut engines = Vec::new();
         for m in route {
             let vocab = m.path(root, "vocab");
@@ -333,8 +337,11 @@ impl Translator {
 
     /// Переводит абзац по предложениям: длиннее модели не запоминают. `None` после отмены.
     pub fn translate(&self, text: &str, cancel: &AtomicBool) -> Option<String> {
+        if let Some((head, words)) = heading(text) {
+            return Some(format!("{head} {}", self.translate(words, cancel)?));
+        }
         let mut out: Vec<String> = Vec::new();
-        for s in short_parts(text) {
+        for s in short_parts(&crate::language::fix_letters(text, self.from)) {
             let mut now = s;
             if foreign(&now, self.from) {
                 out.push(now);
@@ -350,6 +357,19 @@ impl Translator {
         }
         Some(out.join(self.glue))
     }
+}
+
+/// Отделяет начало сообщения в чате игры: «[1. General] [Имя]:». Каналы и имена не переводятся.
+/// Закрывающая скобка при распознавании иногда теряется.
+pub fn heading(text: &str) -> Option<(&str, &str)> {
+    let end = text.find(": ")? + 1;
+    let (head, words) = (&text[..end], text[end..].trim());
+    let lost = [head, text]
+        .iter()
+        .all(|s| s.matches('[').count() > s.matches(']').count());
+    let whole = head.ends_with("]:") || lost;
+    (head.starts_with('[') && whole && head.chars().count() <= 64 && !words.is_empty())
+        .then_some((head, words))
 }
 
 /// Отделяет имя в начале сообщения чата. Китайские имена модель не знает и придумывает на их
@@ -623,6 +643,30 @@ mod tests {
         let ready = all.iter().filter(|m| m.ready(&root)).count();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!((done, ready), (Ok(true), MODELS.len()));
+    }
+
+    #[test]
+    fn names_in_a_game_chat_are_kept() {
+        for (text, head) in [
+            (
+                "[1. General - City] [Anna]: free portals",
+                "[1. General - City] [Anna]:",
+            ),
+            ("[5. Trade] [Anna : 2H: a [staff] now", "[5. Trade] [Anna :"),
+        ] {
+            assert_eq!(heading(text).unwrap().0, head);
+        }
+        for text in [
+            "[Anna] says: hello",
+            "[Note] the file: see below",
+            "[Warning: the file is damaged]",
+            "Anna: hello",
+            "[Anna]:",
+            "[Anna]: ",
+            "",
+        ] {
+            assert_eq!(heading(text), None, "{text}");
+        }
     }
 
     /// Падение закрыло бы всю программу, поэтому любой текст должен переводиться или пропускаться.

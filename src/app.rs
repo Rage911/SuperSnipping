@@ -14,6 +14,7 @@ use crate::settings::Settings;
 use crate::shot::{Format, Shot};
 use crate::strip::popup;
 use crate::track::Track;
+use crate::translate::{self, Order, Placed, Task};
 use crate::util::*;
 use crate::win::{self, Handler, Spec};
 use crate::{clipboard, overlay};
@@ -111,6 +112,9 @@ pub enum Note {
     Progress(u32, u32),
     /// Найден путь элемента, к которому должна прилипнуть пометка.
     Followed(Followed),
+    /// Перевод прямо на снимке: чем занят и чем закончился. Число это номер заказа.
+    Placing(u32, String),
+    Placed(u32, Placed),
 }
 
 pub struct Followed {
@@ -225,6 +229,7 @@ pub fn apply_settings(c: Config) -> std::io::Result<()> {
     win::tell_all(WM_NEW_SETTINGS);
     if let Some(h) = home() {
         h.buttons();
+        h.keep_on_top();
     }
     Ok(())
 }
@@ -413,7 +418,7 @@ fn tray_menu(x: i32, y: i32) {
         3 => start_soon(Mode::Pin),
         4 => open_settings(),
         5 => win::destroy(a.hwnd.get()),
-        6 => open_home(),
+        6 => open_current(),
         7 => about(a.hwnd.get()),
         n if n >= 100 => {
             choose(|c| c.prompt = (n - 100).min(c.prompts.len() - 1));
@@ -498,6 +503,9 @@ fn give_focus_back() -> bool {
 /// Выделение отменили.
 pub fn cancelled(back: bool) {
     uncover();
+    if let Some(h) = home() {
+        h.ask_later();
+    }
     if back {
         give_focus_back();
     }
@@ -523,6 +531,9 @@ pub fn captured(mode: Mode, at: RECT, shot: Shot) {
             uncover();
             let elsewhere = !from_home && give_focus_back();
             h.present(!elsewhere);
+            if cfg().translate_in_place {
+                h.translate_here(false);
+            }
             if let Some(s) = next {
                 translate_next(win::window_rect(h.hwnd()), s);
             }
@@ -532,9 +543,9 @@ pub fn captured(mode: Mode, at: RECT, shot: Shot) {
             translate(at, shot);
         }
         Mode::Pin => {
-            // Главное окно не должно снова лечь поверх закреплённой области.
+            // Главное окно сменится окном области.
             let a = app();
-            if home().is_some_and(|h| h.step_aside(&at) && h.hwnd() == a.return_to.get()) {
+            if home().is_some_and(|h| h.step_aside() && h.hwnd() == a.return_to.get()) {
                 a.return_to.set(HWND::default());
             }
             cancelled(true);
@@ -564,6 +575,15 @@ fn need_home(beside: Option<&RECT>) -> Result<Rc<Home>> {
     Ok(h)
 }
 
+/// Показывает то окно, которое сейчас в деле: закреплённой области или главное.
+pub fn open_current() {
+    let chat = app().chat.borrow().clone();
+    match chat {
+        Some(p) => p.raise(),
+        None => open_home(),
+    }
+}
+
 pub fn open_home() {
     match need_home(None) {
         Ok(h) => h.present(true),
@@ -584,10 +604,14 @@ fn open_clip(at: RECT, f: Finished) {
 
 /// Убирает закреплённую область и возвращается в главное окно.
 pub fn unpin() {
-    let old = app().chat.borrow_mut().take();
-    open_home();
+    // Окно, которое уступило место, вернётся само, а открытое могло остаться под игрой.
+    let returns = home().is_some_and(|h| h.aside());
+    let old = app().chat.borrow().clone();
     if let Some(p) = old {
         p.close();
+    }
+    if !returns || !home().is_some_and(|h| h.on_screen()) {
+        open_home();
     }
 }
 
@@ -660,7 +684,8 @@ fn report(s: &str) {
         // Пока окно с ошибкой открыто, программа не завершается.
         panel_opened();
         unsafe {
-            MessageBoxW(None, pw(&s), pw(&title), MB_ICONWARNING | MB_SETFOREGROUND);
+            let flags = MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST;
+            MessageBoxW(None, pw(&s), pw(&title), flags);
         }
         let a = app();
         a.panels.set(a.panels.get().saturating_sub(1));
@@ -726,7 +751,7 @@ pub fn panel_closed(p: &Panel) {
         let gone = a.chat.borrow_mut().take();
         drop(gone);
         win::tell_all(WM_AREA);
-        // Окно сворачивалось, чтобы не закрывать область; теперь ему ничто не мешает.
+        // Главное окно уступало место окну области и теперь возвращается вместе со снимком.
         if let Some(h) = home()
             && h.aside()
         {
@@ -770,6 +795,16 @@ pub fn copy_gif(p: &Path) -> bool {
 
 pub fn clear_clipboard() {
     clipboard::clear(hwnd());
+}
+
+/// Человек сейчас выделяет новый снимок.
+pub fn snipping() -> bool {
+    overlay::is_open()
+}
+
+/// Отметка о содержимом буфера обмена, если его положила туда программа.
+pub fn clip_stamp() -> Option<u32> {
+    clipboard::stamp(hwnd())
 }
 
 pub fn copy_image(s: &Shot) -> bool {
@@ -1052,6 +1087,44 @@ pub fn follow(
     });
 }
 
+/// Заменяет текст на снимке переводом в фоновом потоке; ответ придёт в `Note::Placed`.
+pub fn translate_in_place(
+    shot: Shot,
+    job: u32,
+    approved: bool,
+    cancel: Arc<AtomicBool>,
+    gone: Arc<AtomicBool>,
+) {
+    let order = Order {
+        cfg: (*cfg()).clone(),
+        task: Task::Snip(Arc::new(shot)),
+        tag: None,
+        approved,
+        gone,
+    };
+    let reporter = reporter();
+    std::thread::spawn(move || {
+        let mut status = |s| reporter.send(Note::Placing(job, s));
+        if let Some(r) = translate::in_place(&order, &cancel, &mut status) {
+            reporter.send(Note::Placed(job, r));
+        }
+    });
+}
+
+/// Спрашивает, загрузить ли модель перевода. `None`, если окно закрыли без ответа.
+pub fn ask_download(owner: HWND, what: &str) -> Option<bool> {
+    let (s, title) = (
+        w(&format!("{what}\n\n{}?", t(T::Download))),
+        w("SuperSnipping"),
+    );
+    let flags = MB_YESNO | MB_ICONQUESTION;
+    match unsafe { MessageBoxW(Some(owner), pw(&s), pw(&title), flags) } {
+        IDYES => Some(true),
+        IDNO => Some(false),
+        _ => None,
+    }
+}
+
 /// Здесь лежат анимации, которые нужны только буферу обмена.
 pub fn temp_dir() -> PathBuf {
     std::env::temp_dir().join("SuperSnipping")
@@ -1229,7 +1302,7 @@ impl Handler for App {
                 tray(NIM_ADD, None);
             }
             WM_HOTKEY | WM_HOOKED => hotkey_pressed(wp.0),
-            WM_SECOND_LAUNCH => open_home(),
+            WM_SECOND_LAUNCH => open_current(),
             WM_QUIT_CHECK => {
                 if done() {
                     win::destroy(hwnd);
@@ -1318,6 +1391,16 @@ impl Handler for App {
                         Note::Progress(version, percent) => {
                             if let Some(h) = home() {
                                 h.progress(version, percent);
+                            }
+                        }
+                        Note::Placing(job, s) => {
+                            if let Some(h) = home() {
+                                h.placing(job, &s);
+                            }
+                        }
+                        Note::Placed(job, r) => {
+                            if let Some(h) = home() {
+                                h.placed(job, r);
                             }
                         }
                         Note::Followed(f) => {

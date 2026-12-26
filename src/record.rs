@@ -4,6 +4,7 @@ use crate::capture::grab_frame;
 use crate::clip::{Clip, StoreWriter};
 use crate::draw::Canvas;
 use crate::i18n::{T, t};
+use crate::live::Slot;
 use crate::shot::Shot;
 use crate::util::{NewFile, rect, rh, rw};
 use std::collections::HashMap;
@@ -60,6 +61,7 @@ impl Recorder {
         kind: Kind,
         dir: PathBuf,
         longest: Option<Duration>,
+        live: Slot,
         done: impl FnOnce(std::result::Result<Finished, String>) + Send + 'static,
     ) -> Recorder {
         let stop = Arc::new(AtomicBool::new(false));
@@ -75,8 +77,8 @@ impl Recorder {
             };
             let res = name.create().map_err(|e| e.to_string()).and_then(|path| {
                 let r = match kind {
-                    Kind::Mp4 => record_movie(&area, &path, &flag, &first),
-                    Kind::Gif => record_frames(&area, &path, &flag, &first, longest),
+                    Kind::Mp4 => record_movie(&area, &path, &flag, &first, live),
+                    Kind::Gif => record_frames(&area, &path, &flag, &first, longest, live),
                 };
                 if r.is_err() {
                     let _ = std::fs::remove_file(&path);
@@ -145,15 +147,25 @@ pub fn video_size(w: i32, h: i32) -> (i32, i32) {
 
 type First = OnceLock<Instant>;
 
+/// Снимает кадр. Живой перевод в снимок экрана не попадает, поэтому кладём его сами.
+fn shoot(screen: &mut Canvas, area: &RECT, live: &Slot) {
+    let _ = grab_frame(screen, area);
+    if let Some(v) = crate::live::last(live) {
+        crate::layer::cover(screen.pixels_mut(), area, &v);
+    }
+}
+
 fn record_movie(
     area: &RECT,
     path: &Path,
     stop: &AtomicBool,
     first: &First,
+    live: Slot,
 ) -> std::result::Result<Finished, String> {
     let _media = Media::start()?;
-    let (w, h) = video_size(rw(area), rh(area));
-    let (length, poster) = mp4_session(area, path, (w, h), stop, first).map_err(|e| e.message())?;
+    let size = video_size(rw(area), rh(area));
+    let r = mp4_session(area, path, size, stop, first, &live);
+    let (length, poster) = r.map_err(|e| e.message())?;
     Ok(Finished {
         clip: Clip::movie(path.to_path_buf(), length, poster),
         limit: false,
@@ -166,11 +178,12 @@ fn mp4_session(
     size: (i32, i32),
     stop: &AtomicBool,
     first: &First,
+    live: &Slot,
 ) -> Result<(Duration, Shot)> {
     let (sw, sh) = (rw(area), rh(area));
     let (w, h) = size;
     let mut out = Mp4Out::new(path, w, h)?;
-    let screen = Canvas::new(sw, sh)?;
+    let mut screen = Canvas::new(sw, sh)?;
     let scaled = if (w, h) == (sw, sh) {
         None
     } else {
@@ -190,7 +203,7 @@ fn mp4_session(
         // Если компьютер не успевает, пропускаем кадры, а не копим отставание.
         next = (next + step).max(at);
         // Кадр мог не сняться из-за блокировки экрана: повторяем предыдущий.
-        let _ = grab_frame(&screen, area);
+        shoot(&mut screen, area, live);
         let frame = match &scaled {
             None => &screen,
             Some(c) if shrink => {
@@ -634,12 +647,13 @@ fn record_frames(
     stop: &AtomicBool,
     started: &First,
     longest: Option<Duration>,
+    live: Slot,
 ) -> std::result::Result<Finished, String> {
     let text = |e: windows::core::Error| e.message().to_string();
-    let screen = Canvas::new(rw(area), rh(area)).map_err(text)?;
+    let mut screen = Canvas::new(rw(area), rh(area)).map_err(text)?;
     let all = rect(0, 0, screen.w, screen.h);
-    let shoot = || {
-        let _ = grab_frame(&screen, area);
+    let mut shoot = || {
+        shoot(&mut screen, area, &live);
         screen
             .crop(&all)
             .expect("canvas is never empty")

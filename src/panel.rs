@@ -7,6 +7,8 @@ use crate::config::{Reader, Service};
 use crate::draw::{Canvas, Fonts, Theme, colorref};
 use crate::frame::Frame;
 use crate::i18n::{T, t, tf};
+use crate::layer::{self, Layer};
+use crate::live::{self, Live, News, View as LiveView};
 use crate::record::{Finished, Kind, Recorder};
 use crate::shot::Shot;
 use crate::strip::{Btn, Face, HEIGHT, Strip, popup};
@@ -25,7 +27,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETRECT, SetWindowTheme, WM_MOUSELEAVE};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w as wide};
 
@@ -47,14 +49,24 @@ const DOWNLOAD: u16 = 13;
 const USE_LOCAL: u16 = 14;
 const USE_MYMEMORY: u16 = 15;
 const ADD_LANGUAGE: u16 = 16;
+/// Живой перевод, где его показывать и на какой язык.
+const LIVE: u16 = 17;
+const LIVE_WHERE: u16 = 18;
+const LIVE_TO: u16 = 19;
 
 const TICK: usize = 1;
+/// Пока перевод лежит поверх чата, окно и рамка видны, только если мышь рядом.
+const HOVER: usize = 2;
+const COME: Duration = Duration::from_millis(250);
+const LEAVE: Duration = Duration::from_millis(1200);
 const STATUS: i32 = 26;
 const QUEUE_MAX: usize = 10;
 /// Сколько прошлых ответов показывать модели ради единых имён и терминов.
 const HISTORY: usize = 3;
 
 enum Msg {
+    /// Весть от живого перевода с таким номером.
+    Live(u32, News),
     Ai(Event),
     Ocr(std::result::Result<Option<String>, String>),
 }
@@ -76,6 +88,50 @@ struct Chat {
 
     /// Промпт, модель и адрес, с которыми переводили в прошлый раз.
     used: RefCell<Vec<String>>,
+    live: Lively,
+}
+
+/// Всё, что относится к живому переводу.
+struct Lively {
+    engine: RefCell<Option<Live>>,
+    /// Номер нынешнего запуска: вести от прежних не нужны.
+    number: Cell<u32>,
+    layer: RefCell<Option<Rc<Layer>>>,
+    view: RefCell<Option<Arc<LiveView>>>,
+    /// Нынешний движок для записи экрана: за время записи он может смениться.
+    slot: live::Slot,
+    /// Языки, для которых нужно согласие на загрузку модели, и что именно загружать.
+    need: RefCell<Vec<(&'static str, String)>>,
+    /// Последняя ошибка: при каждой новой попытке она приходит снова.
+    error: RefCell<String>,
+    /// Окно позвали нарочно: оно ждёт, пока к нему подведут мышь.
+    called: Cell<bool>,
+    /// Место окна до того, как оно сжалось до одних кнопок.
+    full: Cell<Option<RECT>>,
+    /// Рядом ли мышь и с какого времени.
+    near: Cell<(bool, Instant)>,
+    hidden: Cell<bool>,
+    /// Открыто меню одной из кнопок.
+    menu: Cell<bool>,
+}
+
+impl Default for Lively {
+    fn default() -> Lively {
+        Lively {
+            engine: RefCell::default(),
+            number: Cell::new(0),
+            layer: RefCell::default(),
+            view: RefCell::default(),
+            slot: live::Slot::default(),
+            need: RefCell::default(),
+            error: RefCell::default(),
+            called: Cell::new(false),
+            full: Cell::new(None),
+            near: Cell::new((true, Instant::now())),
+            hidden: Cell::new(false),
+            menu: Cell::new(false),
+        }
+    }
 }
 
 enum View {
@@ -201,13 +257,384 @@ impl Panel {
             recorder: RefCell::default(),
 
             used: RefCell::default(),
+            live: Lively::default(),
         };
         let res = Panel::open(&inflate(area, 6), View::Chat(chat), T::AreaTitle, false);
         match &res {
+            Ok(p) if app::cfg().live => p.start_live(),
             Ok(p) => p.set_status(t(T::AreaReady), false),
             Err(_) => win::destroy(frame.hwnd.get()),
         }
         res
+    }
+
+    // ---- Живой перевод ----
+
+    pub fn is_live(&self) -> bool {
+        self.chat_state()
+            .is_some_and(|c| c.live.engine.borrow().is_some())
+    }
+
+    /// Перевод лежит поверх области, а не в этом окне.
+    fn is_over(&self) -> bool {
+        self.is_live() && !app::cfg().live_in_window
+    }
+
+    fn toggle_live(&self) {
+        let on = !self.is_live();
+        app::update_cfg(|c| c.live = on);
+        if on {
+            self.start_live();
+        } else {
+            self.stop_live();
+        }
+    }
+
+    /// Возвращает развёрнутому окну обычный размер: иначе он смешался бы с размером полоски кнопок.
+    fn unzoom(&self) {
+        let hwnd = self.hwnd.get();
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    fn start_live(&self) {
+        let Some(c) = self.chat_state() else { return };
+        self.unzoom();
+        // Начатый перевод текстом больше не нужен.
+        self.cancel.borrow().store(true, Relaxed);
+        self.job.set(self.job.get() + 1);
+        self.busy.set(false);
+        let running = c.running.borrow_mut().take();
+        if running.is_some() {
+            // Недоделанный снимок потом можно будет перевести снова.
+            c.last_hash.set(0);
+            self.drop_reply();
+        }
+        if !app::cfg().live_in_window && c.live.layer.borrow().is_none() {
+            match Layer::new() {
+                Ok(l) => *c.live.layer.borrow_mut() = Some(l),
+                Err(e) => {
+                    // Окно должно остаться рабочим, а не застрять на полпути.
+                    app::update_cfg(|c| c.live = false);
+                    self.stop_live();
+                    let s = format!("{}\n{}", t(T::ErrCapture), e.message());
+                    return self.set_status(&s, true);
+                }
+            }
+        }
+        self.run_live();
+        c.live.near.set((true, Instant::now()));
+        // Ширина окна зависит от того, какие кнопки остались.
+        self.buttons();
+        self.shape_live();
+        unsafe {
+            SetTimer(Some(self.hwnd.get()), HOVER, 100, None);
+        }
+    }
+
+    /// Запускает движок с нынешними настройками вместо прежнего.
+    fn run_live(&self) {
+        let Some(c) = self.chat_state() else { return };
+        let number = c.live.number.get() + 1;
+        c.live.number.set(number);
+        c.live.need.borrow_mut().clear();
+        c.live.error.borrow_mut().clear();
+        let (tx, hwnd) = (self.tx.clone(), self.hwnd.get().0 as isize);
+        let tell = move |n| {
+            if tx.send((0, Msg::Live(number, n))).is_ok() {
+                post(hwnd, WM_EVENTS, 0, 0);
+            }
+        };
+        let old = c.live.engine.borrow_mut().take();
+        drop(old);
+        let new = Live::start(c.frame.area(), (*app::cfg()).clone(), tell);
+        live::put(&c.live.slot, Some(new.shared()));
+        *c.live.engine.borrow_mut() = Some(new);
+        self.set_status(t(T::Recognizing), false);
+        // Прежний перевод больше не нужен, а новому может оказаться нечего показать.
+        self.show_view();
+    }
+
+    fn stop_live(&self) {
+        let Some(c) = self.chat_state() else { return };
+        self.end_live();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd.get()), HOVER);
+        }
+        self.reveal();
+        self.unzoom();
+        self.shape_live();
+        if c.recorder.borrow().is_none() {
+            self.set_status(t(T::AreaReady), false);
+        }
+        self.buttons();
+    }
+
+    /// Останавливает движок и убирает слой; само окно не трогает.
+    fn end_live(&self) {
+        let Some(c) = self.chat_state() else { return };
+        c.live.number.set(c.live.number.get() + 1);
+        c.live.need.borrow_mut().clear();
+        live::put(&c.live.slot, None);
+        let engine = c.live.engine.borrow_mut().take();
+        let layer = c.live.layer.borrow_mut().take();
+        let view = c.live.view.borrow_mut().take();
+        drop((engine, view));
+        if let Some(l) = layer {
+            l.close();
+        }
+    }
+
+    /// Поверх чата от окна остаются одни кнопки, а перевод в окне получает размер области.
+    fn shape_live(&self) {
+        let Some(c) = self.chat_state() else { return };
+        let hwnd = self.hwnd.get();
+        let live = self.is_live();
+        unsafe {
+            let _ = ShowWindow(self.edit.get(), if live { SW_HIDE } else { SW_SHOWNA });
+        }
+        let r = win::window_rect(hwnd);
+        let full = c.live.full.get().unwrap_or(r);
+        let (w, h) = if live {
+            c.live.full.set(Some(full));
+            let (cw, ch) = win::client_size(hwnd);
+            let bars = px(HEIGHT + STATUS, self.dpi.get()) + rh(&r) - ch;
+            if self.is_over() {
+                (self.min_w.get(), bars)
+            } else {
+                let a = c.frame.area();
+                ((rw(&a) + rw(&r) - cw).max(self.min_w.get()), rh(&a) + bars)
+            }
+        } else {
+            c.live.full.set(None);
+            (rw(&full), rh(&full))
+        };
+        let wa = work_area(&r);
+        let (w, h) = (w.min(rw(&wa)), h.min(rh(&wa)));
+        let x = r.left.min(wa.right - w).max(wa.left);
+        let y = r.top.min(wa.bottom - h).max(wa.top);
+        let mut to = rect(x, y, w, h);
+        // Выросшее окно не должно само наехать на оригинал.
+        let area = inflate(&c.frame.area(), 6);
+        if live && intersect(&r, &area).is_none() && intersect(&to, &area).is_some() {
+            to = place_beside(&area, w, h, px(10, self.dpi.get()));
+        }
+        unsafe {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, None, to.left, to.top, rw(&to), rh(&to), flags);
+        }
+        self.layout();
+    }
+
+    fn live_news(&self, n: News) {
+        let Some(c) = self.chat_state() else { return };
+        match n {
+            News::Frame => {}
+            News::Read => self.reading_done(),
+            News::Status(s, bad) => {
+                let asked = !c.live.need.borrow().is_empty();
+                // Та же ошибка повторяется при каждой попытке: показывать ради неё окно снова
+                // не нужно.
+                let again = bad && *c.live.error.borrow() == s;
+                if bad || s.is_empty() {
+                    c.live.error.replace(s.clone());
+                }
+                if s.is_empty() && asked {
+                    // Одна модель загрузилась, а о другой ещё не ответили.
+                    self.ask_model();
+                } else if s.is_empty() {
+                    // Прежнее сообщение устарело.
+                    self.show_status("", false);
+                } else if again {
+                    // Её могло сменить сообщение о загрузке.
+                    if *self.status.borrow() != (one_line(&s), true) {
+                        self.status_until.set(None);
+                        self.show_status(&s, true);
+                    }
+                } else {
+                    self.set_status(&s, bad);
+                }
+            }
+            News::Need(language, what) => {
+                c.live.need.borrow_mut().push((language, what));
+                self.ask_model();
+            }
+        }
+    }
+
+    /// Показывает, какую модель нужно загрузить. Языков может быть несколько: они идут по одному.
+    fn ask_model(&self) {
+        let Some(c) = self.chat_state() else { return };
+        let what = c.live.need.borrow().first().map(|n| n.1.clone());
+        if let Some(what) = what {
+            self.set_status(&tf(T::AskModel, &what), false);
+            // Вопрос должен успеть попасться на глаза, но отвечать на него не обязательно.
+            let until = Instant::now() + Duration::from_secs(12);
+            self.status_until.set(Some(until));
+            if app::snipping() {
+                c.live.called.set(true);
+            } else {
+                self.reveal();
+            }
+        }
+        self.buttons();
+    }
+
+    fn reading_done(&self) {
+        if self.status.borrow().0 == t(T::Recognizing) {
+            self.show_status("", false);
+        }
+    }
+
+    /// Показывает последний кадр живого перевода.
+    fn show_view(&self) {
+        let Some(c) = self.chat_state() else { return };
+        let view = c.live.engine.borrow().as_ref().and_then(Live::view);
+        // Пока область двигали, мог прийти кадр с прежнего места.
+        let area = c.frame.area();
+        let same = |v: &Arc<LiveView>| {
+            (v.area.left, v.area.top) == (area.left, area.top)
+                && (rw(&v.area), rh(&v.area)) == (rw(&area), rh(&area))
+        };
+        // Затемнённый экран, на котором выделяют снимок, переводить не нужно.
+        let view = view.filter(|v| same(v) && !app::snipping());
+        let layer = c.live.layer.borrow().clone();
+        if let Some(l) = layer {
+            match &view {
+                Some(v) => l.show(v, self.hwnd.get()),
+                None => l.hide(),
+            }
+        }
+        *c.live.view.borrow_mut() = view;
+        if !self.is_over() {
+            let (w, h) = win::client_size(self.hwnd.get());
+            let dpi = self.dpi.get();
+            let body = rect(0, px(HEIGHT, dpi), w, h - px(HEIGHT + STATUS, dpi));
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd.get()), Some(&body), false);
+            }
+        }
+    }
+
+    /// Показывает окно и рамку, когда мышь рядом, и прячет, когда она ушла.
+    fn hover(&self) {
+        let Some(c) = self.chat_state() else { return };
+        // Пока выделяют снимок, окно и рамка только мешали бы.
+        if !self.is_over() || app::snipping() {
+            return;
+        }
+        let layer = c.live.layer.borrow().clone();
+        if let Some(l) = layer.filter(|_| !c.live.menu.get()) {
+            l.keep_above(&c.frame.area(), &[c.frame.hwnd.get(), self.hwnd.get()]);
+        }
+        let (x, y) = cursor();
+        let own = win::window_rect(self.hwnd.get());
+        let hidden = c.live.hidden.get();
+        let over = inside(&inflate(&c.frame.bounds(), 6), x, y)
+            || !hidden && inside(&inflate(&own, 6), x, y);
+        if over {
+            c.live.called.set(false);
+        }
+        let held = unsafe { GetCapture() };
+        // Ошибку и вопрос нужно успеть прочитать, но висеть вечно они не должны.
+        let read = self.status_until.get().is_none_or(|t| Instant::now() >= t);
+        let asked = !c.live.need.borrow().is_empty();
+        let needed = c.live.menu.get()
+            || c.live.called.get()
+            || (asked || self.status.borrow().1) && !read
+            || held == self.hwnd.get()
+            || held == c.frame.hwnd.get();
+        let near = needed || over;
+        let (was, since) = c.live.near.get();
+        if was != near {
+            return c.live.near.set((near, Instant::now()));
+        }
+        if near && hidden && (needed || since.elapsed() >= COME) {
+            self.reveal();
+        } else if !near && !hidden && since.elapsed() >= LEAVE {
+            c.live.hidden.set(true);
+            // Красная рамка напоминает, что идёт запись.
+            c.frame.show(c.recorder.borrow().is_some());
+            unsafe {
+                let _ = ShowWindow(self.hwnd.get(), SW_HIDE);
+            }
+        }
+    }
+
+    fn reveal(&self) {
+        let Some(c) = self.chat_state() else { return };
+        if c.live.hidden.replace(false) {
+            c.frame.show(true);
+            unsafe {
+                let _ = ShowWindow(self.hwnd.get(), SW_SHOWNOACTIVATE);
+            }
+            win::raise(c.frame.hwnd.get());
+            win::raise(self.hwnd.get());
+        }
+        c.live.near.set((true, Instant::now()));
+    }
+
+    /// Меню: поверх оригинала или в этом окне.
+    fn choose_where(&self) {
+        let own = app::cfg().live_in_window;
+        let items = [
+            (1, t(T::LiveOver).to_string(), !own),
+            (2, t(T::LiveInWindow).to_string(), own),
+        ];
+        let at = self.strip.below(self.hwnd.get(), LIVE_WHERE);
+        let own = match popup(self.hwnd.get(), at, &items) {
+            1 => false,
+            2 => true,
+            _ => return,
+        };
+        app::update_cfg(|c| (c.live, c.live_in_window) = (true, own));
+        if self.is_live() {
+            self.end_live();
+            self.reveal();
+        }
+        self.start_live();
+    }
+
+    fn choose_live_language(&self) {
+        let now = app::cfg().target();
+        let names = crate::i18n::NAMES.iter().enumerate();
+        let items: Vec<_> = names
+            .map(|(i, (code, name))| (i + 1, name.to_string(), *code == now))
+            .collect();
+        let at = self.strip.below(self.hwnd.get(), LIVE_TO);
+        let n = popup(self.hwnd.get(), at, &items);
+        if n > 0 {
+            // О новом языке узнают все окна, и это тоже.
+            app::choose(|c| c.target = crate::i18n::NAMES[n - 1].0.into());
+        }
+    }
+
+    /// Рисует живой перевод внутри окна.
+    fn paint_view(&self, dc: HDC, body: &RECT) {
+        let Ok(mut c) = Canvas::new(rw(body), rh(body)) else {
+            return;
+        };
+        let all = rect(0, 0, c.w, c.h);
+        c.pix().fill(&all, self.theme.bg);
+        let view = self.chat_state().and_then(|c| c.live.view.borrow().clone());
+        if let Some(v) = view {
+            let p = &v.picture;
+            let k = (c.w as f64 / p.w as f64).min(c.h as f64 / p.h as f64);
+            let (w, h) = ((p.w as f64 * k) as i32, (p.h as f64 * k) as i32);
+            if let Ok(mut from) = Canvas::new(p.w, p.h) {
+                from.pixels_mut().copy_from_slice(&p.px);
+                unsafe {
+                    SetStretchBltMode(c.dc, HALFTONE);
+                    let (x, y) = ((c.w - w) / 2, (c.h - h) / 2);
+                    let src = Some(from.dc);
+                    let _ = StretchBlt(c.dc, x, y, w, h, src, 0, 0, p.w, p.h, SRCCOPY);
+                }
+            }
+        }
+        c.blit(dc, body.left, body.top, &all);
     }
 
     /// `active`: окно забирает фокус.
@@ -419,7 +846,7 @@ impl Panel {
     }
 
     fn show_status(&self, s: &str, bad: bool) {
-        *self.status.borrow_mut() = (s.replace('\n', "  ·  "), bad);
+        *self.status.borrow_mut() = (one_line(s), bad);
         win::repaint(self.hwnd.get());
     }
 
@@ -503,6 +930,10 @@ impl Panel {
     /// Снимает закреплённую область и отправляет её на перевод.
     pub fn shoot(&self) {
         let Some(c) = self.chat_state() else { return };
+        // Живой перевод и так всё показывает.
+        if self.is_live() {
+            return;
+        }
         let shot = match grab_shot(&c.frame.area()) {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -604,8 +1035,15 @@ impl Panel {
 
     fn drain(&self) {
         let mut text = String::new();
+        let mut frame = false;
         while let Ok((job, msg)) = self.rx.try_recv() {
             match msg {
+                Msg::Live(n, news) => {
+                    if self.chat_state().is_some_and(|c| c.live.number.get() == n) {
+                        frame |= matches!(news, News::Frame);
+                        self.live_news(news);
+                    }
+                }
                 _ if job != self.job.get() => {}
                 Msg::Ai(Event::Text(s)) => text.push_str(&s),
                 Msg::Ai(Event::Status(s)) => self.set_status(&s, false),
@@ -618,6 +1056,9 @@ impl Panel {
             }
         }
         self.reply_text(&text);
+        if frame {
+            self.show_view();
+        }
     }
 
     fn reply_text(&self, s: &str) {
@@ -649,7 +1090,7 @@ impl Panel {
     fn reply_end(&self, e: Event) {
         let mut again = false;
         let failed = match e {
-            Event::Text(_) | Event::Status(_) | Event::Offer(_) => return,
+            Event::Text(_) | Event::Part(..) | Event::Status(_) | Event::Offer(_) => return,
             Event::Discard => return self.drop_reply(),
             Event::Fail(s, retry) => {
                 again = retry;
@@ -782,7 +1223,8 @@ impl Panel {
         let (reporter, hwnd) = (app::reporter(), self.hwnd.get().0 as isize);
         let area = c.frame.area();
         c.frame.set_recording(true);
-        let r = Recorder::start(area, kind, app::temp_dir(), longest, move |r| {
+        let live = c.live.slot.clone();
+        let r = Recorder::start(area, kind, app::temp_dir(), longest, live, move |r| {
             reporter.send(Note::Recorded(hwnd, area, r));
         });
         *c.recorder.borrow_mut() = Some(r);
@@ -831,7 +1273,7 @@ impl Panel {
     }
 
     pub fn has_text(&self) -> bool {
-        !self.text.borrow().is_empty() || self.busy.get()
+        !self.text.borrow().is_empty() || self.busy.get() || self.is_live()
     }
 
     /// Запись закончилась; сама она откроется в главном окне.
@@ -842,6 +1284,9 @@ impl Panel {
         }
         c.recorder.borrow_mut().take();
         c.frame.set_recording(false);
+        if c.live.hidden.get() {
+            c.frame.show(false);
+        }
         match r {
             Ok(f) if f.limit => self.set_status(t(T::GifLimit), false),
             Ok(_) => self.set_status(t(T::Ready), false),
@@ -875,15 +1320,28 @@ impl Panel {
             let tip = format!("{}: {}", t(T::ServiceLabel), translate::title(cfg.service));
             Btn::new(WAY, Face::None, translate::name(cfg.target()), &tip)
         };
+        let live = self.is_live();
         let mut ways = vec![way.menu()];
+        if live {
+            // Живой перевод всегда идёт без интернета, поэтому выбирать нужно только язык.
+            let name = translate::name(cfg.target());
+            ways = vec![Btn::new(LIVE_TO, Face::Icon('\u{f2b7}'), name, t(T::TargetLabel)).menu()];
+        }
         // Язык текста важен, только когда его читает Windows.
         let tag = self.ocr_tag.borrow().clone();
-        if cfg.reader() == Reader::Windows {
+        if cfg.reader() == Reader::Windows && !live {
             let name = tag.as_deref().unwrap_or("");
             ways.push(Btn::new(LANGUAGE, Face::Icon('\u{e8d2}'), name, t(T::TextLanguage)).menu());
         }
         let add = Btn::new(ADD_LANGUAGE, Face::Icon('\u{e774}'), t(T::AddLanguage), "");
-        match self.offer.get() {
+        let need = self
+            .chat_state()
+            .is_some_and(|c| !c.live.need.borrow().is_empty());
+        match self.offer.get().filter(|_| !live) {
+            _ if need => {
+                let load = Face::Icon('\u{e896}');
+                ways.insert(0, Btn::new(DOWNLOAD, load, t(T::Download), "").primary());
+            }
             Some(Offer::Download) => {
                 let load = Face::Icon('\u{e896}');
                 ways.insert(0, Btn::new(DOWNLOAD, load, t(T::Download), "").primary());
@@ -942,7 +1400,13 @@ impl Panel {
             View::Chat(c) => {
                 let unpin = Face::Icon('\u{e72b}');
                 b.push(Btn::new(UNPIN, unpin, t(T::Unpin), t(T::UnpinTip)));
-                b.push(Btn::new(SHOOT, Face::Icon('\u{f2b7}'), t(T::Translate), "").gap());
+                let face = Face::Icon('\u{e8c1}');
+                let button = Btn::new(LIVE, face, t(T::Live), t(T::LiveTip));
+                b.push(button.on(live).gap());
+                b.push(Btn::new(LIVE_WHERE, Face::None, "", t(T::LiveWhere)).menu());
+                if !live {
+                    b.push(Btn::new(SHOOT, Face::Icon('\u{f2b7}'), t(T::Translate), ""));
+                }
                 b.push(icon(COPY_IMAGE, '\u{e722}', T::CopySnip));
                 let name = cfg.record.ext().to_uppercase();
                 if c.recorder.borrow().is_some() {
@@ -956,7 +1420,9 @@ impl Panel {
                 }
                 ways[0] = ways[0].clone().gap();
                 b.extend(ways);
-                b.push(icon(COPY, '\u{e8c8}', T::CopyText).enabled(has_text).gap());
+                if !live {
+                    b.push(icon(COPY, '\u{e8c8}', T::CopyText).enabled(has_text).gap());
+                }
                 b.push(icon(SETTINGS, '\u{e713}', T::Settings));
             }
         }
@@ -1019,6 +1485,9 @@ impl Panel {
                 c.text(s, &r, fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
                 c.blit(dc, 0, h - bottom, &all);
             }
+            if self.is_live() && h > top + bottom {
+                self.paint_view(dc, &rect(0, top, w, h - top - bottom));
+            }
             let _ = EndPaint(hwnd, &ps);
         }
     }
@@ -1060,6 +1529,10 @@ impl Panel {
     }
 
     pub fn raise(&self) {
+        self.reveal();
+        if let Some(c) = self.chat_state() {
+            c.live.called.set(self.is_over());
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd.get(), SW_SHOWNOACTIVATE);
         }
@@ -1144,6 +1617,22 @@ impl Panel {
     fn click(&self, id: u16) {
         match id {
             WAY => self.choose_way(),
+            LIVE => self.toggle_live(),
+            LIVE_WHERE => self.choose_where(),
+            LIVE_TO => self.choose_live_language(),
+            DOWNLOAD if self.is_live() => {
+                if let Some(c) = self.chat_state() {
+                    let first = {
+                        let mut v = c.live.need.borrow_mut();
+                        (!v.is_empty()).then(|| v.remove(0))
+                    };
+                    if let (Some((l, _)), Some(e)) = (first, &*c.live.engine.borrow()) {
+                        e.approve(l);
+                    }
+                }
+                self.show_status("", false);
+                self.ask_model();
+            }
             DOWNLOAD => {
                 self.approved.set(true);
                 self.again();
@@ -1172,8 +1661,14 @@ impl Panel {
             SHOOT => self.shoot(),
             COPY_IMAGE => {
                 if let Some(c) = self.chat_state() {
-                    match grab_shot(&c.frame.area()) {
-                        Ok(s) => {
+                    let area = c.frame.area();
+                    match grab_shot(&area) {
+                        Ok(mut s) => {
+                            // Живой перевод на снимки экрана не попадает, а в этом он нужен.
+                            let view = c.live.engine.borrow().as_ref().and_then(Live::view);
+                            if let Some(v) = view {
+                                layer::cover(&mut s.px, &area, &v);
+                            }
                             app::autosave(&s);
                             let (key, bad) = if app::copy_image(&s) {
                                 (T::CopiedImage, false)
@@ -1197,6 +1692,11 @@ impl Panel {
     }
 }
 
+/// Сообщение в одну строку для полоски внизу.
+fn one_line(s: &str) -> String {
+    s.replace('\n', "  ·  ")
+}
+
 /// Сдвигает место окна, если на нём уже лежит другое окно программы: иначе новый перевод
 /// закрыл бы прежний.
 fn free_place(mut r: RECT, own: HWND, step: i32) -> RECT {
@@ -1218,9 +1718,22 @@ impl Handler for Panel {
             WM_NEW_SETTINGS => {
                 // Способ могли настроить: прежнее предложение больше не нужно.
                 self.offer.set(None);
+                if self.is_live() {
+                    self.run_live();
+                }
                 self.buttons();
             }
-            WM_AREA => self.hide_from_capture(),
+            WM_AREA => {
+                self.hide_from_capture();
+                if let Some(c) = self.chat_state()
+                    && let Some(e) = &*c.live.engine.borrow()
+                {
+                    e.move_to(c.frame.area());
+                }
+                if self.is_live() {
+                    self.show_view();
+                }
+            }
             WM_ESCAPE if self.chat_state().is_none() => self.close(),
             WM_SETFOCUS => unsafe {
                 let _ = SetFocus(Some(self.edit.get()));
@@ -1236,15 +1749,25 @@ impl Handler for Panel {
                 self.hide_from_capture();
                 return None;
             }
+            WM_TIMER if wp.0 == HOVER => self.hover(),
             WM_TIMER => self.tick(),
             WM_GETMINMAXINFO => {
                 let m = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
                 m.ptMinTrackSize.x = self.min_w.get();
-                m.ptMinTrackSize.y = px(180, self.dpi.get());
+                let least = if self.is_over() { 90 } else { 180 };
+                m.ptMinTrackSize.y = px(least, self.dpi.get());
             }
             WM_DPICHANGED => {
                 let dpi = (wp.0 & 0xffff) as u32;
-                self.dpi.set(dpi);
+                let old = self.dpi.replace(dpi) as i32;
+                if let Some(c) = self.chat_state()
+                    && let Some(f) = c.live.full.get()
+                {
+                    let k = |v: i32| v * dpi as i32 / old.max(1);
+                    c.live
+                        .full
+                        .set(Some(rect(f.left, f.top, k(rw(&f)), k(rh(&f)))));
+                }
                 *self.fonts.borrow_mut() = Fonts::new(dpi);
                 self.buttons();
                 let r = unsafe { *(lp.0 as *const RECT) };
@@ -1281,6 +1804,7 @@ impl Handler for Panel {
                 if cfg.remember_place && (cfg.translation_window.is_none() || !still) {
                     self.keep_place();
                 }
+                self.end_live();
                 if let Some(c) = self.chat_state() {
                     if let Some(r) = &*c.recorder.borrow() {
                         r.stop();
@@ -1294,7 +1818,14 @@ impl Handler for Panel {
                 if let Some(id) = self.strip.mouse(hwnd, msg, wp, lp)
                     && let Some(me) = self.me.upgrade()
                 {
+                    let menu = |on| {
+                        if let Some(c) = me.chat_state() {
+                            c.live.menu.set(on);
+                        }
+                    };
+                    menu(true);
                     me.click(id);
+                    menu(false);
                 }
             }
             _ => return None,

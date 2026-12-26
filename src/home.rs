@@ -10,6 +10,7 @@ use crate::i18n::{T, t, tf};
 use crate::player::Player;
 use crate::shot::Shot;
 use crate::strip::{Btn, Face, HEIGHT, Strip, popup};
+use crate::translate::Placed;
 use crate::util::*;
 use crate::win::{self, Handler, Spec};
 use std::cell::{Cell, RefCell};
@@ -43,6 +44,7 @@ const ANIMATE: u16 = 14;
 const FOLDER: u16 = 15;
 const SAVE_GIF: u16 = 16;
 const STICK: u16 = 17;
+const IN_PLACE: u16 = 18;
 const NEON: u16 = 12;
 const OWN_COLOR: u16 = 13;
 const TOOLS: u16 = 20;
@@ -82,6 +84,30 @@ struct Pic {
     /// Снимок со всеми готовыми пометками.
     base: Shot,
     saved: Option<Saved>,
+    /// Снимок до перевода, пока вместо него показан перевод. У перевода свой файл.
+    plain: Option<Shot>,
+    saved_in_place: Option<Saved>,
+}
+
+impl Pic {
+    fn new(at: RECT, orig: Shot, saved: Option<Saved>) -> Pic {
+        Pic {
+            at,
+            base: orig.clone(),
+            orig,
+            saved,
+            plain: None,
+            saved_in_place: None,
+        }
+    }
+
+    /// Файл того, что сейчас показано.
+    fn file(&self) -> Option<&Saved> {
+        match self.plain {
+            Some(_) => self.saved_in_place.as_ref(),
+            None => self.saved.as_ref(),
+        }
+    }
 }
 
 /// Снимок в размере окна. Начатая пометка и анимация рисуются только здесь,
@@ -188,7 +214,7 @@ pub struct Home {
     /// Мышь над видом; точка под ней.
     over: Cell<bool>,
     dot: Cell<Option<(u64, usize)>>,
-    /// Окно свернули сами, чтобы не закрывать закреплённую область.
+    /// Окно спрятали сами: на его месте открыто окно закреплённой области.
     stepped_aside: Cell<bool>,
     /// Тянут ползунок времени.
     seeking: Cell<bool>,
@@ -197,6 +223,22 @@ pub struct Home {
     /// Что ещё сказать, когда запись будет готова: предел длины, стрелке не за что держаться.
     remark: Cell<Option<T>>,
     search: RefCell<Arc<AtomicBool>>,
+    /// Последний заказ на перевод прямо на снимке и его отмена.
+    place_job: Cell<u32>,
+    place_cancel: RefCell<Arc<AtomicBool>>,
+    /// Окно закрыто: загружать модель больше не для кого.
+    gone: Arc<AtomicBool>,
+    /// Загрузку модели для нынешнего заказа разрешили.
+    place_approved: Cell<bool>,
+    /// Вопрос о загрузке на экране или ждёт, пока закончат выделять новый снимок.
+    asking: Cell<bool>,
+    question: RefCell<Option<String>>,
+    /// Что было в буфере обмена, когда программа последний раз его меняла.
+    copied: Cell<Option<u32>>,
+    /// Перевод этого снимка попросили кнопкой, и в буфер обмена он попадёт в любом случае.
+    wanted: Cell<bool>,
+    /// Файл анимации того варианта снимка, который сейчас не показан.
+    other_slot: RefCell<Saved>,
 }
 
 impl Home {
@@ -240,6 +282,15 @@ impl Home {
             searching: Cell::new(0),
             remark: Cell::new(None),
             search: RefCell::default(),
+            place_job: Cell::new(0),
+            place_cancel: RefCell::default(),
+            gone: Arc::default(),
+            place_approved: Cell::new(false),
+            asking: Cell::new(false),
+            question: RefCell::default(),
+            copied: Cell::new(None),
+            wanted: Cell::new(false),
+            other_slot: RefCell::default(),
         });
         let hwnd = win::create(
             Spec {
@@ -410,12 +461,26 @@ impl Home {
                 }
             }
         }
+        self.keep_on_top();
         if self.refit.replace(false) {
             self.fit();
             self.layout();
         }
         unsafe {
             let _ = UpdateWindow(hwnd);
+        }
+    }
+
+    /// Держит окно поверх остальных, если так выбрано в параметрах.
+    pub fn keep_on_top(&self) {
+        let z = if app::cfg().on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.hwnd.get(), Some(z), 0, 0, 0, 0, flags);
         }
     }
 
@@ -428,17 +493,18 @@ impl Home {
         unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
     }
 
-    /// Сворачивает окно, если оно лежит поверх `area`: иначе оно попало бы в её снимки.
-    pub fn step_aside(&self, area: &RECT) -> bool {
+    /// Уступает место окну закреплённой области: пока оно открыто, второе только мешало бы.
+    /// `false`, если окна на экране и так не было.
+    pub fn step_aside(&self) -> bool {
         let hwnd = self.hwnd.get();
-        let over = self.on_screen() && intersect(&win::window_rect(hwnd), area).is_some();
-        if over {
+        let shown = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if shown {
             self.stepped_aside.set(true);
             unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
-        over
+        shown
     }
 
     pub fn aside(&self) -> bool {
@@ -473,6 +539,7 @@ impl Home {
         {
             // GIF заменит снимок, когда допишется, но программу могут закрыть раньше.
             app::copy_image(&s);
+            self.copied.set(app::clip_stamp());
         }
         self.flush();
     }
@@ -482,17 +549,10 @@ impl Home {
     /// Показывает новый снимок. `copied` говорит, удалось ли положить его в буфер обмена.
     pub fn put(&self, at: RECT, shot: Shot, saved: Option<Saved>, copied: bool) {
         let size = format!("{} × {}", shot.w, shot.h);
-        self.replace(
-            Pic {
-                at,
-                base: shot.clone(),
-                orig: shot,
-                saved,
-            },
-            None,
-        );
+        self.replace(Pic::new(at, shot, saved), None);
         self.set_stale(!copied);
         if copied {
+            self.copied.set(app::clip_stamp());
             self.set_status(&format!("{}  ·  {size}", t(T::CopiedImage)), false);
         } else {
             self.set_status(t(T::ErrClipboard), true);
@@ -504,14 +564,11 @@ impl Home {
     /// `limit` значит, что запись остановилась сама.
     pub fn put_clip(&self, at: RECT, clip: Clip, limit: bool) {
         let clip = Arc::new(clip);
-        let pic = Pic {
-            at,
-            orig: clip.poster.clone(),
-            base: clip.poster.clone(),
-            saved: None,
-        };
+        let pic = Pic::new(at, clip.poster.clone(), None);
         let size = (clip.w, clip.h);
         let player = Player::start(clip.clone(), self.hwnd.get().0 as isize, size);
+        // Разрешение загрузить модель относилось к переводу, которого уже не будет.
+        self.place_approved.set(false);
         self.replace(
             pic,
             Some(Movie {
@@ -535,6 +592,9 @@ impl Home {
     /// Убирает всё, что относилось к прошлому снимку.
     fn replace(&self, pic: Pic, movie: Option<Movie>) {
         self.flush();
+        self.stop_placing();
+        self.wanted.set(false);
+        self.question.borrow_mut().take();
         self.stop_playing();
         self.draw_end(true);
         if !app::cfg().autosave {
@@ -542,6 +602,7 @@ impl Home {
             self.cancel_gif();
         }
         *self.slot.borrow_mut() = Saved::default();
+        *self.other_slot.borrow_mut() = Saved::default();
         self.new_version();
         self.search.borrow().store(true, Relaxed);
         *self.search.borrow_mut() = Arc::default();
@@ -574,7 +635,7 @@ impl Home {
                 .pic
                 .borrow()
                 .as_ref()
-                .and_then(|p| p.saved.clone().map(|s| (p.base.clone(), s)));
+                .and_then(|p| p.file().map(|s| (p.base.clone(), s.clone())));
             if let Some((shot, saved)) = task {
                 app::save_in_background(shot, Target::Again(saved));
             }
@@ -602,6 +663,12 @@ impl Home {
 
     /// Кладёт в буфер обмена то, что выбрано: анимацию или неподвижный снимок.
     fn copy(&self) -> bool {
+        let ok = self.copy_chosen();
+        self.copied.set(app::clip_stamp());
+        ok
+    }
+
+    fn copy_chosen(&self) -> bool {
         if self.making.get() {
             // GIF ещё пишется и попадёт в буфер обмена сам.
             return true;
@@ -647,6 +714,7 @@ impl Home {
             return false;
         };
         let ok = app::copy_image(&s);
+        self.copied.set(app::clip_stamp());
         self.set_stale(!ok);
         if ok {
             self.set_status(t(T::CopiedImage), false);
@@ -679,6 +747,155 @@ impl Home {
         }
     }
 
+    // ---- Перевод прямо на снимке ----
+
+    /// Начинает заменять текст снимка переводом. `approved`: загрузить модель уже разрешили.
+    /// Разрешение действует и на следующие снимки, пока модель загружается.
+    pub fn translate_here(&self, approved: bool) {
+        let shot = {
+            let pic = self.pic.borrow();
+            let Some(p) = pic.as_ref().filter(|_| !self.is_movie()) else {
+                return;
+            };
+            p.plain.as_ref().unwrap_or(&p.orig).clone()
+        };
+        self.stop_placing();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.place_cancel.borrow_mut() = cancel.clone();
+        self.set_status(t(T::Translating), false);
+        let approved = approved || self.place_approved.get();
+        self.place_approved.set(approved);
+        let job = self.place_job.get();
+        app::translate_in_place(shot, job, approved, cancel, self.gone.clone());
+    }
+
+    /// Начатый перевод больше не нужен. Счёт общий на всю программу: ответ мог предназначаться
+    /// прежнему окну.
+    fn stop_placing(&self) {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        self.place_cancel.borrow().store(true, Relaxed);
+        self.place_job.set(LAST.fetch_add(1, Relaxed) + 1);
+    }
+
+    pub fn placing(&self, job: u32, s: &str) {
+        if self.place_job.get() == job {
+            self.set_status(s, false);
+        }
+    }
+
+    pub fn placed(&self, job: u32, r: Placed) {
+        if self.place_job.get() != job {
+            return;
+        }
+        self.place_approved.set(false);
+        match r {
+            Placed::Picture(s, short) => {
+                // Если за это время скопировали что-то другое, это нужнее нового снимка.
+                let ours = app::clip_stamp();
+                let same = ours.is_some() && ours == self.copied.get();
+                // Начатая анимация и так заняла бы буфер обмена.
+                let soon = self.stale.get() || self.making.get();
+                let ours = self.wanted.take() || soon || same;
+                self.swap(Some(s), ours);
+                if let Some(why) = short {
+                    self.set_status(&why, true);
+                } else if !ours {
+                    self.set_status(t(T::Ready), false);
+                }
+            }
+            Placed::Nothing(why) => self.set_status(t(why), false),
+            Placed::Fail(s) => self.set_status(&s, true),
+            Placed::Ask(s) => {
+                self.set_status(&s, false);
+                *self.question.borrow_mut() = Some(s);
+                self.ask();
+            }
+        }
+    }
+
+    /// Спрашивает о загрузке модели. Окно с вопросом прервало бы начатое выделение, поэтому
+    /// во время него вопрос ждёт.
+    fn ask(&self) {
+        if self.asking.get() || app::snipping() {
+            return;
+        }
+        let Some(s) = self.question.borrow_mut().take() else {
+            return;
+        };
+        self.asking.set(true);
+        let answer = app::ask_download(self.hwnd.get(), &s);
+        self.asking.set(false);
+        // Пока вопрос был на экране, могли сделать новый снимок: ответ относится и к нему.
+        self.question.borrow_mut().take();
+        match answer {
+            Some(true) if app::cfg().translate_in_place => {
+                self.wanted.set(true);
+                self.translate_here(true);
+            }
+            Some(false) => {
+                app::update_cfg(|c| c.translate_in_place = false);
+                self.stop_placing();
+                self.buttons();
+            }
+            _ => {}
+        }
+    }
+
+    /// Выделение закончено: отложенный вопрос можно задать, но не раньше, чем закроется его окно.
+    pub fn ask_later(&self) {
+        if self.question.borrow().is_some() {
+            crate::util::post(self.hwnd.get().0 as isize, WM_ASK, 0, 0);
+        }
+    }
+
+    /// Показывает снимок с переводом, а без него возвращает оригинал. Рисунок остаётся.
+    /// `copy`: положить показанное в буфер обмена.
+    fn swap(&self, translated: Option<Shot>, copy: bool) {
+        let shown = self.pic.borrow().as_ref().map(|p| p.plain.is_some());
+        if shown.is_none() || (translated.is_none() && shown == Some(false)) {
+            return;
+        }
+        // Анимация у перевода и у оригинала лежит в разных файлах.
+        if translated.is_none() || shown == Some(false) {
+            self.slot.swap(&self.other_slot);
+        }
+        // Последние правки относятся к файлу того, что показано сейчас.
+        self.flush();
+        self.stop_playing();
+        self.cancel_gif();
+        let fresh = {
+            let mut pic = self.pic.borrow_mut();
+            let Some(p) = pic.as_mut() else { return };
+            match translated {
+                Some(s) => {
+                    let old = std::mem::replace(&mut p.orig, s);
+                    p.plain.get_or_insert(old);
+                }
+                None => match p.plain.take() {
+                    Some(s) => p.orig = s,
+                    None => return,
+                },
+            }
+            p.base = compose(&p.orig, &self.marks.borrow());
+            (p.plain.is_some() && p.saved_in_place.is_none()).then(|| p.base.clone())
+        };
+        match fresh.and_then(|s| app::autosave(&s)) {
+            Some(file) => {
+                if let Some(p) = self.pic.borrow_mut().as_mut() {
+                    p.saved_in_place = Some(file);
+                }
+            }
+            // Пока был показан другой вариант, рисунок мог измениться.
+            None => self.changed.set(true),
+        }
+        self.new_version();
+        self.layout();
+        if copy {
+            self.copy();
+        }
+        self.buttons();
+    }
+
     // ---- Анимация ----
 
     fn animate(&self) {
@@ -704,6 +921,7 @@ impl Home {
         self.drawing.borrow_mut().animation = style;
         // Выбранный вручную вариант пишется в свой файл, а не поверх прежнего.
         *self.slot.borrow_mut() = Saved::default();
+        *self.other_slot.borrow_mut() = Saved::default();
         self.cancel_gif();
         self.new_version();
         match style {
@@ -741,6 +959,7 @@ impl Home {
         // вставить по ошибке.
         self.set_stale(false);
         app::clear_clipboard();
+        self.copied.set(app::clip_stamp());
         let slot = self.slot.borrow().clone();
         app::animate(shot, marks, style, version, slot, cancel);
         self.set_status(t(T::MakingGif), false);
@@ -759,6 +978,7 @@ impl Home {
         self.making.set(true);
         self.set_stale(false);
         app::clear_clipboard();
+        self.copied.set(app::clip_stamp());
         let scene = self.scene(1.0, 1.0);
         let slot = self.slot.borrow().clone();
         app::export(clip, scene, version, slot, cancel);
@@ -1423,6 +1643,10 @@ impl Home {
             let face = Face::Icon('\u{f2b7}');
             let translate = Btn::new(TRANSLATE, face, t(T::Translate), tip);
             top.insert(1, translate.on(on).gap());
+            if !movie {
+                let b = icon(IN_PLACE, '\u{e8c1}', t(T::InPlaceTip));
+                top.insert(2, b.on(app::cfg().translate_in_place));
+            }
             let gif = self.gif.borrow().clone();
             let save = if movie {
                 key(T::SaveClip, "Ctrl+S")
@@ -1508,11 +1732,30 @@ impl Home {
             SNIP_TRANSLATE => app::begin(Mode::Translate),
             SNIP_PIN => app::begin(Mode::Pin),
             SETTINGS => app::open_settings(),
+            IN_PLACE => {
+                let on = !app::cfg().translate_in_place;
+                app::update_cfg(|c| c.translate_in_place = on);
+                self.buttons();
+                if on {
+                    // Кнопку нажали ради этого снимка: он и должен оказаться в буфере обмена.
+                    self.wanted.set(true);
+                    self.translate_here(false);
+                } else {
+                    self.stop_placing();
+                    self.place_approved.set(false);
+                    self.wanted.set(false);
+                    self.question.borrow_mut().take();
+                    self.set_status("", false);
+                    self.swap(None, true);
+                }
+            }
             TRANSLATE if !self.is_movie() => {
                 let on = !app::cfg().translate_all;
                 app::update_cfg(|c| c.translate_all = on);
                 self.buttons();
-                if on && let Some(s) = self.picture() {
+                // Переведённый снимок переводить ещё раз незачем: в окне нужен оригинал.
+                let plain = self.pic.borrow().as_ref().and_then(|p| p.plain.clone());
+                if on && let Some(s) = plain.or_else(|| self.picture()) {
                     app::translate_next(win::window_rect(self.hwnd.get()), s);
                 }
             }
@@ -1533,7 +1776,7 @@ impl Home {
             PIN => {
                 let at = self.pic.borrow().as_ref().map(|p| p.at);
                 if let Some(at) = at {
-                    self.step_aside(&at);
+                    self.step_aside();
                     app::pin(at);
                 }
             }
@@ -1787,6 +2030,7 @@ impl Handler for Home {
                 }
             }
             WM_FRAME => self.frame_ready(),
+            WM_ASK => self.ask(),
             WM_GETMINMAXINFO => {
                 let m = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
                 let (w, h) = self.outer(self.min_w.get(), self.header() + self.footer());
@@ -1892,6 +2136,8 @@ impl Handler for Home {
                 return None;
             }
             WM_DESTROY => {
+                self.stop_placing();
+                self.gone.store(true, Relaxed);
                 if self.searching.replace(0) > 0 {
                     // Ждать уже некому: собираем запись со стрелкой, которая стоит на месте.
                     self.search.borrow().store(true, Relaxed);

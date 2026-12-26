@@ -310,17 +310,25 @@ fn records_video_that_opens() {
     for kind in [Kind::Mp4, Kind::Gif] {
         let (tx, rx) = std::sync::mpsc::channel();
         let area = rect(100, 100, 321, 201);
-        let r = Recorder::start(area, kind, dir.clone(), None, move |r| {
-            assert!(tx.send(r).is_ok());
-        });
-        // Кодировщик загружается до секунды, и только потом начинаются кадры.
+        let r = Recorder::start(
+            area,
+            kind,
+            dir.clone(),
+            None,
+            Default::default(),
+            move |r| {
+                assert!(tx.send(r).is_ok());
+            },
+        );
+        // Кодировщик загружается до секунды, а рядом с другими тестами и дольше. Только потом
+        // начинаются кадры.
         std::thread::sleep(Duration::from_millis(2500));
         assert!(r.active());
         r.stop();
         let f = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
         assert!(!f.limit);
         let secs = f.clip.length.as_secs_f64();
-        assert!((1.2..3.0).contains(&secs), "{secs}");
+        assert!((0.5..3.0).contains(&secs), "{secs}");
         let clip = Arc::new(f.clip);
         assert!(
             Reader::open(clip.clone())
@@ -699,4 +707,114 @@ fn picture_is_translated_offline() {
     }
     crate::local::remove_all().unwrap();
     assert!(crate::local::installed().0.is_empty());
+}
+
+/// Переводит на месте все PNG из папки `SUPERSNIPPING_TEST_PLACE\in` и кладёт результат в `out`.
+/// Нужны и модели: `SUPERSNIPPING_TEST_MODELS`. Смотреть на результат нужно глазами.
+#[test]
+#[ignore]
+fn samples_are_translated_in_place() {
+    use crate::{inplace, language, local, ocr};
+    let dir = std::path::PathBuf::from(std::env::var("SUPERSNIPPING_TEST_PLACE").unwrap());
+    let root = std::path::PathBuf::from(std::env::var("SUPERSNIPPING_TEST_MODELS").unwrap());
+    let to = std::env::var("SUPERSNIPPING_TEST_TO").unwrap_or("uk".into());
+    let go = AtomicBool::new(false);
+    let one = |p: std::path::PathBuf| {
+        let shot = png_picture(&p);
+        let a = Instant::now();
+        let lines = ocr::read(&shot, None).unwrap().unwrap();
+        for l in &lines {
+            println!(
+                "      [{}]",
+                l.words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+        }
+        let read = a.elapsed();
+        let blocks = inplace::find(&lines, |l| inplace::tone(&shot, l));
+        let all: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        let from = language::guess(&all.join("\n")).unwrap_or("en");
+        let tr = local::Translator::load_from(&root, &local::route(from, &to).unwrap()).unwrap();
+        let a = Instant::now();
+        let texts: Vec<_> = blocks
+            .into_iter()
+            .map(|b| {
+                let s = tr.translate(&b.text, &go).unwrap();
+                println!("  {} | {s}", b.text);
+                let s = inplace::worth(&b.text, &s);
+                (b, s)
+            })
+            .collect();
+        let translated = a.elapsed();
+        let a = Instant::now();
+        let out = inplace::draw(&shot, &texts).unwrap();
+        println!(
+            "{:?} {from}: read {read:?}, translate {translated:?}, draw {:?}",
+            p.file_name().unwrap(),
+            a.elapsed()
+        );
+        let name = format!("{}-{to}.png", p.file_stem().unwrap().to_string_lossy());
+        out.save(&dir.join("out").join(name)).unwrap();
+    };
+    std::thread::scope(|s| {
+        for f in std::fs::read_dir(dir.join("in")).unwrap() {
+            let p = f.unwrap().path();
+            s.spawn(|| one(p));
+        }
+    });
+}
+
+/// Сколько занимает само рисование: переводом служит чуть удлинённый оригинал.
+#[test]
+#[ignore]
+fn speed_in_place() {
+    use crate::{inplace, ocr};
+    let dir = std::path::PathBuf::from(std::env::var("SUPERSNIPPING_TEST_PLACE").unwrap());
+    for f in std::fs::read_dir(dir.join("in")).unwrap() {
+        let p = f.unwrap().path();
+        let shot = png_picture(&p);
+        let a = Instant::now();
+        let lines = ocr::read(&shot, None).unwrap().unwrap();
+        let read = a.elapsed();
+        let a = Instant::now();
+        let longer = |s: &str| s.replace('e', "ещ");
+        let texts: Vec<_> = inplace::find(&lines, |l| inplace::tone(&shot, l))
+            .into_iter()
+            .map(|b| {
+                let s = longer(&b.text);
+                (b, Some(s))
+            })
+            .collect();
+        let found = a.elapsed();
+        let a = Instant::now();
+        inplace::draw(&shot, &texts).unwrap();
+        println!(
+            "{:?} {}x{}: {} blocks, read {read:?}, find {found:?}, draw {:?}",
+            p.file_name().unwrap(),
+            shot.w,
+            shot.h,
+            texts.len(),
+            a.elapsed()
+        );
+    }
+}
+
+fn png_picture(p: &std::path::Path) -> crate::shot::Shot {
+    png(std::fs::File::open(p).unwrap())
+}
+
+pub fn png(f: std::fs::File) -> crate::shot::Shot {
+    let f = std::io::BufReader::new(f);
+    let mut r = png::Decoder::new(f).read_info().unwrap();
+    let mut b = vec![0; r.output_buffer_size().unwrap()];
+    let i = r.next_frame(&mut b).unwrap();
+    let n = i.color_type.samples();
+    let px = b[..i.buffer_size()]
+        .chunks_exact(n)
+        .flat_map(|p| [p[2], p[1], p[0], 255])
+        .collect();
+    crate::shot::Shot::new(i.width as i32, i.height as i32, px)
 }

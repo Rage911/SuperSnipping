@@ -60,6 +60,7 @@ const AUTO_DOWNLOAD: i32 = 44;
 const LOCAL_LIST: i32 = 45;
 const LOCAL_DELETE: i32 = 46;
 const REMEMBER: i32 = 47;
+const ON_TOP: i32 = 48;
 
 const FORMATS: [Format; 2] = [Format::Webp, Format::Png];
 const READERS: [Reader; 2] = [Reader::Model, Reader::Windows];
@@ -197,7 +198,7 @@ impl Settings {
             rx,
         });
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = rect(0, 0, px(540, dpi), px(530, dpi));
+        let mut r = rect(0, 0, px(540, dpi), px(556, dpi));
         unsafe {
             let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
                 &mut r,
@@ -213,7 +214,12 @@ impl Settings {
             Spec {
                 title: &format!("SuperSnipping: {}", t(T::Settings)),
                 style,
-                ex: WS_EX_CONTROLPARENT,
+                // Иначе параметры открылись бы под главным окном, которое держится поверх всех.
+                ex: if app::cfg().on_top {
+                    WS_EX_CONTROLPARENT | WS_EX_TOPMOST
+                } else {
+                    WS_EX_CONTROLPARENT
+                },
                 rect: rect(
                     wa.left + (rw(&wa) - ww) / 2,
                     wa.top + ((rh(&wa) - wh) / 2).max(0),
@@ -376,7 +382,7 @@ impl Settings {
             WS_TABSTOP.0 | WS_CLIPSIBLINGS.0,
             NONE,
             TABS,
-            (10, 10, 520, 468),
+            (10, 10, 520, 494),
         );
         for (i, key) in [T::TabGeneral, T::TabTranslate].into_iter().enumerate() {
             let mut s = w(t(key));
@@ -447,6 +453,7 @@ impl Settings {
         }
         self.note(0, -1, t(T::GifLimitNote), 402, 34);
         self.check(0, REMEMBER, T::RememberPlace, 442);
+        self.check(0, ON_TOP, T::MainOnTop, 468);
 
         self.label(1, T::ServiceLabel, 48);
         self.combo(
@@ -525,10 +532,10 @@ impl Settings {
         );
         self.group.set(Group::Always);
 
-        self.button(None, ABOUT, t(T::About), (10, 490, 130, 28));
-        self.button(None, OK, t(T::Ok), (218, 490, 100, 28));
-        self.button(None, CANCEL, t(T::Cancel), (324, 490, 100, 28));
-        self.button(None, APPLY, t(T::Apply), (430, 490, 100, 28));
+        self.button(None, ABOUT, t(T::About), (10, 516, 130, 28));
+        self.button(None, OK, t(T::Ok), (218, 516, 100, 28));
+        self.button(None, CANCEL, t(T::Cancel), (324, 516, 100, 28));
+        self.button(None, APPLY, t(T::Apply), (430, 516, 100, 28));
     }
 
     // ---- Чтение и запись полей ----
@@ -588,6 +595,7 @@ impl Settings {
         self.send(AUTOSTART, BM_SETCHECK, self.was_autostart.get() as usize, 0);
         self.send(EXIT, BM_SETCHECK, cfg.exit_on_close as usize, 0);
         self.send(REMEMBER, BM_SETCHECK, cfg.remember_place as usize, 0);
+        self.send(ON_TOP, BM_SETCHECK, cfg.on_top as usize, 0);
         self.send(HOTKEYS, BM_SETCHECK, cfg.hotkeys_enabled as usize, 0);
         self.send(AUTOSAVE, BM_SETCHECK, cfg.autosave as usize, 0);
         self.put(FOLDER, &cfg.save_dir.to_string_lossy());
@@ -970,6 +978,7 @@ impl Settings {
         cfg.hotkey_translate = name(combos[1]);
         cfg.hotkey_area = name(combos[2]);
         cfg.remember_place = self.checked(REMEMBER);
+        cfg.on_top = self.checked(ON_TOP);
         cfg.auto_download = self.checked(AUTO_DOWNLOAD);
         cfg.target = match self.selected(TARGET) {
             0 => "auto".into(),
@@ -1007,6 +1016,16 @@ impl Settings {
         }
         *self.seen.borrow_mut() = (cfg.service, cfg.target, cfg.prompt);
         self.touch(false);
+        // Главное окно могло только что встать поверх всех, и параметры остались бы под ним.
+        let place = if cfg.on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd.get(), Some(place), 0, 0, 0, 0, flags);
+        }
         true
     }
 

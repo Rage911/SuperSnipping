@@ -10,11 +10,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DwmSetWindowAttribute,
+    DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w as wide};
 
@@ -147,6 +148,37 @@ pub fn no_animation(hwnd: HWND) {
 /// Мгновенно убирает окно с экрана, не меняя его места и порядка. Нужно на время снимка.
 pub fn cloak(hwnd: HWND, on: bool) {
     set_dwm_flag(hwnd, DWMWA_CLOAK, on);
+}
+
+/// Окно действительно на экране: не спрятано и не скрыто самой Windows.
+pub fn is_seen(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            size_of::<u32>() as u32,
+        );
+        IsWindowVisible(hwnd).as_bool() && cloaked == 0
+    }
+}
+
+/// Окно принадлежит самой программе.
+pub fn is_ours(hwnd: HWND) -> bool {
+    let mut process = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut process));
+        process == GetCurrentProcessId()
+    }
+}
+
+/// Поднимает окно над всеми, в том числе над теми, что сами держатся поверх остальных.
+pub fn raise(hwnd: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    }
 }
 
 pub fn window_rect(hwnd: HWND) -> RECT {

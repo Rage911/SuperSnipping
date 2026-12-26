@@ -324,6 +324,13 @@ keys! {
     AddLanguage,
     AboutSupport,
     TranslateTip,
+    InPlaceTip,
+    Live,
+    LiveTip,
+    LiveWhere,
+    LiveOver,
+    LiveInWindow,
+    MainOnTop,
     RememberPlace,
 }
 
