@@ -68,6 +68,35 @@ pub enum Reader {
     Windows,
 }
 
+/// Где показывать перевод, когда нажимают «Снимок с переводом».
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Way {
+    /// Поверх снимка, в главном окне.
+    Snip,
+    /// Текстом в отдельном окне.
+    Window,
+    /// Сначала показываем оба: так видно, что вообще есть, а лишнее потом отключат.
+    #[default]
+    Both,
+}
+
+impl Way {
+    pub const ALL: [(Way, T); 3] = [
+        (Way::Snip, T::WaySnip),
+        (Way::Window, T::WayWindow),
+        (Way::Both, T::WayBoth),
+    ];
+
+    pub fn on_snip(self) -> bool {
+        self != Way::Window
+    }
+
+    pub fn in_window(self) -> bool {
+        self != Way::Snip
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Endpoint {
@@ -155,6 +184,12 @@ pub struct Config {
     pub drawing: Drawing,
     /// Закрытие главного окна завершает программу, а не прячет её в трей.
     pub exit_on_close: bool,
+    /// Узнавать при запуске, не вышла ли новая версия.
+    pub check_updates: bool,
+    /// Когда узнавали в прошлый раз, в секундах с 1970 года.
+    pub updates_checked: u64,
+    /// О какой версии просили не напоминать.
+    pub skipped_version: String,
     /// Подсказку про трей уже показывали.
     pub tray_hint_shown: bool,
     pub hotkeys_enabled: bool,
@@ -164,11 +199,10 @@ pub struct Config {
     pub autosave: bool,
     pub save_dir: PathBuf,
     pub format: Format,
+    /// Чем меньше, тем сильнее сжатие и меньше файл.
+    pub jpeg_quality: u8,
     pub service: Service,
-    /// Кнопка «Перевести» зажата: переводится каждый новый снимок.
-    pub translate_all: bool,
-    /// Кнопка перевода на снимке зажата: текст каждого нового снимка заменяется переводом.
-    pub translate_in_place: bool,
+    pub snip_and_translate: Way,
     /// Закреплённая область переводится сама, а перевод показывается в её окне, а не поверх чата.
     pub live: bool,
     pub live_in_window: bool,
@@ -201,6 +235,9 @@ impl Default for Config {
             remember_place: false,
             drawing: Drawing::default(),
             exit_on_close: true,
+            check_updates: true,
+            updates_checked: 0,
+            skipped_version: String::new(),
             tray_hint_shown: false,
             hotkeys_enabled: false,
             hotkey_snip: "Win+Shift+A".into(),
@@ -209,9 +246,9 @@ impl Default for Config {
             autosave: false,
             save_dir: default_save_dir(),
             format: Format::Webp,
+            jpeg_quality: 92,
             service: Service::Local,
-            translate_all: false,
-            translate_in_place: false,
+            snip_and_translate: Way::Both,
             live: false,
             live_in_window: true,
             on_top: false,
@@ -229,6 +266,9 @@ impl Default for Config {
         }
     }
 }
+
+/// Качество JPEG в процентах. Ниже этого текст на снимке уже не прочитать.
+pub const JPEG_QUALITY: std::ops::RangeInclusive<u8> = 30..=100;
 
 /// Нынешний вид файла настроек.
 pub const LAYOUT: u32 = 2;
@@ -341,6 +381,9 @@ impl Config {
             self.prompts = default_prompts(&self.language);
         }
         self.prompt = self.prompt.min(self.prompts.len() - 1);
+        self.jpeg_quality = self
+            .jpeg_quality
+            .clamp(*JPEG_QUALITY.start(), *JPEG_QUALITY.end());
         // Адрес по умолчанию у каждого сервиса свой, иначе ключ ушёл бы не туда.
         for s in Service::ALL {
             if let Some(e) = self.endpoint_mut(s)
@@ -463,6 +506,27 @@ mod tests {
     }
 
     #[test]
+    fn translation_is_shown_both_ways_until_chosen() {
+        let p = temp("ways");
+        std::fs::write(&p, "{}").unwrap();
+        let load = || match Config::load(&p) {
+            Loaded::Ok(c) => c,
+            _ => panic!("must load"),
+        };
+        let shown = |c: &Config| {
+            let way = c.snip_and_translate;
+            (way.on_snip(), way.in_window())
+        };
+        assert_eq!(shown(&load()), (true, true));
+        for (way, expected) in [(Way::Snip, (true, false)), (Way::Window, (false, true))] {
+            let mut c = load();
+            c.snip_and_translate = way;
+            c.save(&p).unwrap();
+            assert_eq!(shown(&load()), expected);
+        }
+    }
+
+    #[test]
     fn hotkeys_are_off_by_default() {
         assert!(!Config::default().hotkeys_enabled);
         assert!(!Config::default().autosave);
@@ -524,10 +588,15 @@ mod tests {
     #[test]
     fn missing_fields_and_bad_index_are_repaired() {
         let p = temp("partial");
-        std::fs::write(&p, "\u{feff}{\"prompt\": 99, \"prompts\": []}").unwrap();
+        std::fs::write(
+            &p,
+            "\u{feff}{\"prompt\": 99, \"prompts\": [], \"jpeg_quality\": 3}",
+        )
+        .unwrap();
         let Loaded::Ok(c) = Config::load(&p) else {
             panic!("must load")
         };
+        assert_eq!(c.jpeg_quality, 30);
         assert_eq!(c.prompt, c.prompts.len() - 1);
         assert!(!c.prompts.is_empty());
         assert!(!c.prompt().text.is_empty());

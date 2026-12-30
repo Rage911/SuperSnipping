@@ -1511,7 +1511,7 @@ mod tests {
                 && let Some(v) = step.view
             {
                 let name = format!("v{n:03}.png");
-                v.0.save(&dir.join("live").join(name)).unwrap();
+                v.0.save(&dir.join("live").join(name), 100).unwrap();
             }
             n += 1;
         }

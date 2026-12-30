@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(wait(&p).view.w, 120);
         // Дальше запись идёт по кругу.
         p.play(true);
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(wait(&p).at < Duration::from_millis(400));
+        let again = (0..60).any(|_| wait(&p).at < Duration::from_millis(400));
+        assert!(again, "the movie must start over");
     }
 }

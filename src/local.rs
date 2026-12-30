@@ -180,7 +180,7 @@ fn home() -> String {
     std::env::var("SUPERSNIPPING_MODELS").unwrap_or_else(|_| HOME.into())
 }
 
-fn sha256(data: &[u8]) -> String {
+pub fn sha256(data: &[u8]) -> String {
     let mut out = [0u8; 32];
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) };
     if status.is_err() {

@@ -6,7 +6,9 @@ A light snipping tool for Windows 10 and 11. Select an area and the screenshot i
 
 ## Download
 
-Get `SuperSnipping.exe` from the [latest release](https://github.com/Rage911/SuperSnipping/releases/latest), put it in any folder and run it. The program is not signed, so Windows SmartScreen may warn you on the first start: choose **More info**, then **Run anyway**.
+Get `SuperSnipping.exe` from the [latest release](https://github.com/Rage911/SuperSnipping/releases/latest) and run it. The program is not signed, so Windows SmartScreen may warn you on the first start: choose **More info**, then **Run anyway**.
+
+The program keeps its settings and translation models next to itself. If you start it among other files, for example in Downloads, it offers to create a `SuperSnipping` folder there and move into it. To remove the program, exit it and delete that folder. If you chose not to move it, delete `SuperSnipping.exe`, `config.json` and the `models` folder instead. If you turned on **Start with Windows** or saved an API key, turn it off and clear the key in the settings first.
 
 ## Screenshots
 
@@ -47,7 +49,7 @@ On a recording, an arrow can stick to a moving element. Here the tail stays in p
 
 ## Features
 
-- **Snip to clipboard.** Nothing to confirm: release the mouse button and paste.
+- **Snip to clipboard.** Nothing to confirm: release the mouse button and paste. A snip can wait a few seconds, long enough to open a menu that would otherwise close.
 - **Offline translation** between ten languages. No key and no account: the model for a language is downloaded once, and after that the text never leaves your computer.
 - **Mixed languages.** A snip or a chat can switch between languages, even within a line, for example Chinese with English words: every paragraph is translated from its own language.
 - **Live translation** of an area of the screen, for example a game chat. It works offline, notices new messages by itself and handles several languages at once. The translation is shown in a window beside the original or lies right over it.
@@ -66,11 +68,17 @@ Shortcuts, start with Windows and automatic saving are off until you turn them o
 
 ### Snips
 
-- **New** (`Ctrl+N`): drag over an area. `Enter` takes the full screen, `Esc` or the right mouse button cancels.
-- **Snip and translate** (**Translate** in the tray menu): the area you select is translated right away. When a snip is already open, **Translate** translates that snip and stays pressed: every new snip is translated too, in the same window. Press it again to stop.
-- The translation opens beside the snip. To have it open where you last left it, and in the same size, turn on **Open the translation window where I left it** in the settings.
-- The button with a letter and a character, next to **Translate**, puts the translation right on the snip, in place of the original text. It stays pressed for new snips too; press it again to bring the original back. It works offline, or through MyMemory if you chose it as the service.
+- **New snip** (`Ctrl+N`): drag over an area. `Enter` takes the full screen, `Esc` or the right mouse button cancels.
+- **Snip after a delay**: the arrow beside **New snip** offers 3, 5 or 10 seconds. The main window hides and a small countdown appears in the corner of the screen. Meanwhile open the menu or tooltip you want to catch: when the time is up, the screen freezes with it still open, and you select an area as usual. Click the countdown to cancel.
+- **Snip and translate**: the area you select is translated right away. The arrow beside the button chooses where, and the choice is remembered:
+  - **Right on the snip**: the translation replaces the text in the picture. Best for menus, tables and other complex layouts, because every phrase stays in its place.
+  - **As text in a separate window**: best for long texts and for copying the translation.
+  - **Both** (the default).
+- **Translation** belongs to the snip that is open now. Press it to translate the snip in the same way, press it again to bring the original back. A new choice in the menu of the arrow changes the open translation at once. **New snip** never translates by itself.
+- The window with the text opens beside the snip and goes together with it: a language chosen there changes the translation on the snip too, and the next snip replaces or closes it. To have the window open where you last left it, and in the same size, turn on **Open the translation window where I left it** in the settings.
+- The translation on the snip is made offline, or through MyMemory if you chose it as the service. With an AI service only the window with the text uses it.
 - **Pin area**: the frame stays on the screen, and the window of the area takes the place of the main one. With a snip open, the button has a menu: select an area, or pin the place where that snip was taken. Move the frame by the tab on top, resize it by the edges. **Unpin** removes the frame and brings the main window back.
+- Snips are saved as lossless WebP, PNG or JPEG. The format for new files and the quality of JPEG are in the settings; **Save as** offers all three each time.
 - To keep the main window above the others, turn on **Keep the main window on top of other windows** in the settings.
 
 ### Live translation
@@ -112,6 +120,14 @@ Other shapes except the highlighter can stick too. A mark is hidden while its el
 
 GIF recordings are limited to 60 seconds and 10 MB by default. A GIF that is too big is scaled down to fit. Both limits are in the settings, and zero removes them. 10 MB is the size up to which Telegram Desktop plays animations from memory.
 
+### Updates
+
+Once a day, when it starts, the program checks whether a new version is out and asks before installing it. If you agree, it downloads the file from this repository, compares its checksum with the one GitHub gives, replaces itself and starts again; the settings and models stay. If you do not, tick **Do not remind me until the next version** and it will stay quiet. To turn the check off, clear **Once a day, when the app starts, check for a new version** in the settings.
+
+If something is open at that moment, for example a snip, the program does not interrupt: the new version opens the next time you start it.
+
+You can also update by hand: exit the program first (right-click the tray icon, **Exit**), then start the new file in the folder where `SuperSnipping` was created, and it offers to replace the older version inside.
+
 ### Window, tray and shortcuts
 
 - Closing the window quits the program once its other windows are closed too. To keep it in the tray, clear **Quit the app completely when its window is closed**.
@@ -143,11 +159,11 @@ Offline translation, MyMemory and text-only models depend on the text recognitio
 
 - With offline translation nothing leaves your computer. The models are downloaded from this repository.
 - Live translation always works offline.
-- With any other service, a snip or its text is sent only when you ask for a translation, press **Recognize with AI** or take a snip while one of the translation buttons is pressed, to the service you chose and nowhere else. MyMemory may store the text it receives.
+- With any other service, a snip or its text is sent only when you ask for a translation, press **Recognize with AI**, use **Snip and translate** or change the language while a translation is open, to the service you chose and nowhere else. MyMemory may store the text it receives.
 - **Copy text** works on your computer with the recognition languages installed in Windows.
 - API keys are kept in Windows Credential Manager, never in the settings file.
 - Recordings and GIFs made for the clipboard are kept in `%TEMP%\SuperSnipping`. Files older than a day are deleted when the program starts.
-- There is no telemetry and no update check.
+- There is no telemetry. The check for a new version only asks GitHub for the latest release; nothing about you or your snips is sent, and you can turn it off.
 
 Settings are stored in `config.json` next to the exe, translation models in the `models` folder beside it, or in `%APPDATA%\SuperSnipping` if that folder is read-only. If the program crashes, the details go to `error.log` in the same place.
 

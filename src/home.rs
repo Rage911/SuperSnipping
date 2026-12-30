@@ -3,7 +3,7 @@
 use crate::animate::{Scene, Style};
 use crate::app::{self, Followed, Gif, Mode, Saved, Target};
 use crate::clip::Clip;
-use crate::config::Drawing;
+use crate::config::{Drawing, Way};
 use crate::draw::{Canvas, Color, Fonts, Pix, Theme, colorref};
 use crate::edit::{Mark, Tool, compose};
 use crate::i18n::{T, t, tf};
@@ -44,11 +44,16 @@ const ANIMATE: u16 = 14;
 const FOLDER: u16 = 15;
 const SAVE_GIF: u16 = 16;
 const STICK: u16 = 17;
-const IN_PLACE: u16 = 18;
 const NEON: u16 = 12;
 const OWN_COLOR: u16 = 13;
-const TOOLS: u16 = 20;
-const COLORS: u16 = 30;
+/// Стрелки рядом с кнопками: снимок с задержкой и где показывать перевод.
+const NEW_LATER: u16 = 19;
+const WAYS: u16 = 20;
+const TOOLS: u16 = 30;
+const COLORS: u16 = 40;
+
+/// На сколько секунд можно отложить снимок.
+const DELAYS: [u32; 3] = [3, 5, 10];
 
 const TOOL_LIST: [(Tool, Face, T); 5] = [
     (Tool::Arrow, Face::Arrow, T::Arrow),
@@ -223,6 +228,12 @@ pub struct Home {
     /// Что ещё сказать, когда запись будет готова: предел длины, стрелке не за что держаться.
     remark: Cell<Option<T>>,
     search: RefCell<Arc<AtomicBool>>,
+    /// Кнопка «Перевод» зажата: этот снимок показан с переводом.
+    translated: Cell<bool>,
+    /// На этом снимке перевод не получился.
+    failed: Cell<bool>,
+    /// На какой язык переводили этот снимок.
+    place_to: Cell<&'static str>,
     /// Последний заказ на перевод прямо на снимке и его отмена.
     place_job: Cell<u32>,
     place_cancel: RefCell<Arc<AtomicBool>>,
@@ -233,6 +244,8 @@ pub struct Home {
     /// Вопрос о загрузке на экране или ждёт, пока закончат выделять новый снимок.
     asking: Cell<bool>,
     question: RefCell<Option<String>>,
+    /// Вопросы, на которые ответили «нет»: при следующем снимке второй раз не задаём.
+    refused: RefCell<Vec<String>>,
     /// Что было в буфере обмена, когда программа последний раз его меняла.
     copied: Cell<Option<u32>>,
     /// Перевод этого снимка попросили кнопкой, и в буфер обмена он попадёт в любом случае.
@@ -282,12 +295,16 @@ impl Home {
             searching: Cell::new(0),
             remark: Cell::new(None),
             search: RefCell::default(),
+            translated: Cell::new(false),
+            failed: Cell::new(false),
+            place_to: Cell::new(""),
             place_job: Cell::new(0),
             place_cancel: RefCell::default(),
             gone: Arc::default(),
             place_approved: Cell::new(false),
             asking: Cell::new(false),
             question: RefCell::default(),
+            refused: RefCell::default(),
             copied: Cell::new(None),
             wanted: Cell::new(false),
             other_slot: RefCell::default(),
@@ -449,11 +466,11 @@ impl Home {
                     SW_SHOW
                 };
                 let _ = ShowWindow(hwnd, show);
-                let _ = SetForegroundWindow(hwnd);
-            } else {
-                if !IsZoomed(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                }
+            } else if !IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            // Фокус не дают, пока в другой программе открыто меню.
+            if !activate || !SetForegroundWindow(hwnd).as_bool() {
                 // Иначе окно могло бы остаться под другими.
                 for z in [HWND_TOPMOST, HWND_NOTOPMOST] {
                     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -469,6 +486,7 @@ impl Home {
         unsafe {
             let _ = UpdateWindow(hwnd);
         }
+        self.ask_later();
     }
 
     /// Держит окно поверх остальных, если так выбрано в параметрах.
@@ -493,6 +511,11 @@ impl Home {
         unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
     }
 
+    /// В окне нет ни снимка, ни записи.
+    pub fn is_empty(&self) -> bool {
+        self.pic.borrow().is_none()
+    }
+
     /// Уступает место окну закреплённой области: пока оно открыто, второе только мешало бы.
     /// `false`, если окна на экране и так не было.
     pub fn step_aside(&self) -> bool {
@@ -505,6 +528,21 @@ impl Home {
             }
         }
         shown
+    }
+
+    /// Прячет окно на время отсчёта: оно закрывало бы то, что хотят снять. Фокус переходит
+    /// к программе, которая была под ним.
+    pub fn duck(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd.get(), SW_HIDE);
+        }
+    }
+
+    /// Возвращает спрятанное окно на прежнее место, не трогая ни фокус, ни порядок окон.
+    pub fn unduck(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd.get(), SW_SHOWNA);
+        }
     }
 
     pub fn aside(&self) -> bool {
@@ -593,6 +631,7 @@ impl Home {
     fn replace(&self, pic: Pic, movie: Option<Movie>) {
         self.flush();
         self.stop_placing();
+        self.translated.set(false);
         self.wanted.set(false);
         self.question.borrow_mut().take();
         self.stop_playing();
@@ -760,6 +799,8 @@ impl Home {
             p.plain.as_ref().unwrap_or(&p.orig).clone()
         };
         self.stop_placing();
+        self.place_to.set(app::cfg().target());
+        self.question.borrow_mut().take();
         let cancel = Arc::new(AtomicBool::new(false));
         *self.place_cancel.borrow_mut() = cancel.clone();
         self.set_status(t(T::Translating), false);
@@ -769,12 +810,106 @@ impl Home {
         app::translate_in_place(shot, job, approved, cancel, self.gone.clone());
     }
 
+    /// Показывает перевод открытого снимка выбранным способом. `new`: снимок только что сделали,
+    /// и в окне с текстом ещё лежит прежний.
+    pub fn show_translation(&self, new: bool) {
+        self.translated.set(true);
+        self.buttons();
+        let way = app::cfg().snip_and_translate;
+        // Рисунок мешал бы читать, поэтому переводится снимок без него.
+        let (shot, shown) = match &*self.pic.borrow() {
+            Some(p) => (
+                p.plain.as_ref().unwrap_or(&p.orig).clone(),
+                p.plain.is_some(),
+            ),
+            None => return,
+        };
+        if !way.on_snip() {
+            self.stop_placing();
+            self.wanted.set(false);
+            self.swap(None, self.owns_clip());
+        } else if !shown {
+            self.translate_here(false);
+        }
+        if !way.in_window() {
+            app::close_follower();
+        } else if new || !app::has_follower() {
+            app::translate_next(win::window_rect(self.hwnd.get()), shot);
+        } else {
+            app::surface_follower();
+        }
+    }
+
+    /// В окне с текстом попробовали снова: снимку, на котором перевод не получился, это тоже
+    /// нужно. `approved`: там же разрешили загрузить модель.
+    pub fn retry(&self, approved: bool) {
+        let plain = self
+            .pic
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.plain.is_none());
+        if plain && self.translated.get() && app::cfg().snip_and_translate.on_snip() {
+            self.translate_here(approved);
+        }
+    }
+
+    /// Возвращает оригинал.
+    fn hide_translation(&self) {
+        self.translated.set(false);
+        self.buttons();
+        self.stop_placing();
+        self.place_approved.set(false);
+        self.wanted.set(false);
+        self.question.borrow_mut().take();
+        self.set_status("", false);
+        // Текст, скопированный из окна с переводом, нужнее оригинала.
+        self.swap(None, self.owns_clip());
+        app::close_follower();
+    }
+
+    /// Окно с текстом закрыли. Если на снимке перевода нет, кнопка больше не зажата.
+    pub fn text_closed(&self) {
+        if !app::cfg().snip_and_translate.on_snip() || self.failed.get() {
+            self.release();
+        }
+    }
+
+    fn release(&self) {
+        if self.translated.replace(false) {
+            self.buttons();
+        }
+    }
+
+    /// Язык перевода сменили в окне с текстом или в параметрах: снимок должен показывать то же
+    /// самое. Смена сервиса открытый снимок никуда сама не отправляет.
+    fn follow_language(&self) {
+        let c = app::cfg();
+        let on = self.translated.get() && c.snip_and_translate.on_snip();
+        if on && self.place_to.get() != c.target() {
+            // Для нового языка нужна другая модель, и о ней спрашивают отдельно.
+            self.place_approved.set(false);
+            self.translate_here(false);
+        }
+    }
+
+    /// В буфере обмена всё ещё лежит то, что положило туда это окно.
+    fn owns_clip(&self) -> bool {
+        let now = app::clip_stamp();
+        now.is_some() && now == self.copied.get()
+    }
+
+    /// Новый снимок не переводится: разрешение загрузить модель к следующим не относится.
+    pub fn forget_approval(&self) {
+        self.place_approved.set(false);
+    }
+
     /// Начатый перевод больше не нужен. Счёт общий на всю программу: ответ мог предназначаться
     /// прежнему окну.
     fn stop_placing(&self) {
         static LAST: AtomicU32 = AtomicU32::new(0);
         self.place_cancel.borrow().store(true, Relaxed);
         self.place_job.set(LAST.fetch_add(1, Relaxed) + 1);
+        self.failed.set(false);
     }
 
     pub fn placing(&self, job: u32, s: &str) {
@@ -791,8 +926,7 @@ impl Home {
         match r {
             Placed::Picture(s, short) => {
                 // Если за это время скопировали что-то другое, это нужнее нового снимка.
-                let ours = app::clip_stamp();
-                let same = ours.is_some() && ours == self.copied.get();
+                let same = self.owns_clip();
                 // Начатая анимация и так заняла бы буфер обмена.
                 let soon = self.stale.get() || self.making.get();
                 let ours = self.wanted.take() || soon || same;
@@ -803,39 +937,71 @@ impl Home {
                     self.set_status(t(T::Ready), false);
                 }
             }
-            Placed::Nothing(why) => self.set_status(t(why), false),
-            Placed::Fail(s) => self.set_status(&s, true),
-            Placed::Ask(s) => {
-                self.set_status(&s, false);
-                *self.question.borrow_mut() = Some(s);
-                self.ask();
+            // Прежний перевод мог остаться от другого языка: вместо него показываем оригинал.
+            Placed::Nothing(why) => {
+                self.swap(None, self.owns_clip());
+                self.set_status(t(why), false);
             }
+            Placed::Fail(s) => {
+                self.swap(None, self.owns_clip());
+                self.set_status(&s, true);
+                self.gave_up();
+            }
+            Placed::Ask(s) => {
+                self.swap(None, self.owns_clip());
+                self.set_status(&s, false);
+                // Нажали кнопку на самом снимке: значит, передумали.
+                if self.wanted.get() || !self.refused.borrow().contains(&s) {
+                    *self.question.borrow_mut() = Some(s);
+                    self.ask();
+                } else {
+                    self.gave_up();
+                }
+            }
+        }
+    }
+
+    /// На снимке перевода не будет. Если его нет и в окне с текстом, отжимаем кнопку: чтобы
+    /// попробовать снова, хватит одного нажатия.
+    fn gave_up(&self) {
+        self.failed.set(true);
+        if !app::cfg().snip_and_translate.in_window() || !app::has_follower() {
+            self.release();
         }
     }
 
     /// Спрашивает о загрузке модели. Окно с вопросом прервало бы начатое выделение, поэтому
     /// во время него вопрос ждёт.
     fn ask(&self) {
-        if self.asking.get() || app::snipping() {
+        // В спрятанном окне вопрос ждёт, пока оно вернётся: сейчас он был бы ни к чему.
+        let hidden = !unsafe { IsWindowVisible(self.hwnd.get()) }.as_bool();
+        if self.asking.get() || hidden || app::snipping() || app::counting() {
             return;
         }
         let Some(s) = self.question.borrow_mut().take() else {
             return;
         };
         self.asking.set(true);
+        let job = self.place_job.get();
         let answer = app::ask_download(self.hwnd.get(), &s);
         self.asking.set(false);
-        // Пока вопрос был на экране, могли сделать новый снимок: ответ относится и к нему.
-        self.question.borrow_mut().take();
+        // Пока вопрос был на экране, могли сделать новый снимок. Если и ему не хватает модели,
+        // ответ относится и к нему.
+        let waits = self.question.borrow_mut().take().is_some();
+        let way = app::cfg().snip_and_translate;
         match answer {
-            Some(true) if app::cfg().translate_in_place => {
-                self.wanted.set(true);
+            Some(true) if self.translated.get() && way.on_snip() => {
                 self.translate_here(true);
+                if way.in_window() {
+                    app::approve_text();
+                }
             }
             Some(false) => {
-                app::update_cfg(|c| c.translate_in_place = false);
-                self.stop_placing();
-                self.buttons();
+                self.refused.borrow_mut().push(s);
+                if waits || self.place_job.get() == job {
+                    self.stop_placing();
+                    self.gave_up();
+                }
             }
             _ => {}
         }
@@ -894,6 +1060,38 @@ impl Home {
             self.copy();
         }
         self.buttons();
+    }
+
+    /// Меню: через сколько секунд сделать снимок.
+    fn choose_delay(&self) {
+        let items = DELAYS.map(|s| (s as usize, tf(T::DelayIn, &s.to_string()), false));
+        let at = self.top.below(self.hwnd.get(), NEW);
+        let n = popup(self.hwnd.get(), at, &items);
+        if n > 0 {
+            app::snip_in(n as u32);
+        }
+    }
+
+    /// Меню: где показывать перевод. Уже переведённый снимок сразу показывается по-новому.
+    fn choose_way(&self) {
+        let now = app::cfg().snip_and_translate;
+        let items: Vec<_> = Way::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, (way, name))| (i + 1, t(*name).to_string(), *way == now))
+            .collect();
+        let at = self.top.below(self.hwnd.get(), SNIP_TRANSLATE);
+        let n = popup(self.hwnd.get(), at, &items);
+        if n == 0 {
+            return;
+        }
+        let (way, name) = Way::ALL[n - 1];
+        app::update_cfg(|c| c.snip_and_translate = way);
+        let s = format!("{}: {}", t(T::HotkeyTranslate), t(name));
+        self.set_status(&s, false);
+        if self.translated.get() {
+            self.show_translation(false);
+        }
     }
 
     /// Меню: выделить область или закрепить то место, где сделан открытый снимок.
@@ -1638,40 +1836,29 @@ impl Home {
         let hwnd = self.hwnd.get();
         let icon = |id, c, tip: &str| Btn::new(id, Face::Icon(c), "", tip);
         let settings = icon(SETTINGS, '\u{e713}', t(T::Settings)).gap();
-        let mut top =
-            vec![Btn::new(NEW, Face::Icon('\u{e710}'), t(T::New), t(T::NewTip)).primary()];
+        let mut top = vec![
+            Btn::new(NEW, Face::Icon('\u{e8c6}'), t(T::Snip), t(T::NewTip)).primary(),
+            Btn::arrow(NEW_LATER, t(T::DelayTip)).primary(),
+        ];
+        let face = Face::Icon('\u{f2b7}');
+        let translate = Btn::new(SNIP_TRANSLATE, face, t(T::HotkeyTranslate), "");
+        top.push(translate.gap());
+        top.push(Btn::arrow(WAYS, t(T::LiveWhere)));
         let mut tools = Vec::new();
         if self.pic.borrow().is_none() {
-            top.push(
-                Btn::new(
-                    SNIP_TRANSLATE,
-                    Face::Icon('\u{f2b7}'),
-                    t(T::HotkeyTranslate),
-                    "",
-                )
-                .gap(),
-            );
             let pin = Face::Icon('\u{e718}');
             top.push(Btn::new(SNIP_PIN, pin, t(T::PinArea), t(T::PinTip)));
             top.push(settings);
         } else {
             let key = |k: T, keys: &str| format!("{} ({keys})", t(k));
-            top.push(Btn::new(TEXT, Face::Icon('\u{e8d2}'), t(T::CopyText), ""));
-            top.push(icon(COPY, '\u{e8c8}', &key(T::Copy, "Ctrl+C")).gap());
             let movie = self.is_movie();
-            // Со снимками кнопка зажимается, а из записи переводится один кадр.
-            let (tip, on) = if movie {
-                ("", false)
-            } else {
-                (t(T::TranslateTip), app::cfg().translate_all)
-            };
-            let face = Face::Icon('\u{f2b7}');
-            let translate = Btn::new(TRANSLATE, face, t(T::Translate), tip);
-            top.insert(1, translate.on(on).gap());
-            if !movie {
-                let b = icon(IN_PLACE, '\u{e8c1}', t(T::InPlaceTip));
-                top.insert(2, b.on(app::cfg().translate_in_place));
-            }
+            // Со снимком кнопка зажимается, а из записи переводится один кадр.
+            let tip = if movie { "" } else { t(T::TranslateTip) };
+            let face = Face::Icon('\u{e8c1}');
+            let shown = Btn::new(TRANSLATE, face, t(T::TranslateTitle), tip);
+            top.push(shown.on(self.translated.get()).gap());
+            top.push(icon(TEXT, '\u{e8d2}', t(T::CopyText)));
+            top.push(icon(COPY, '\u{e8c8}', &key(T::Copy, "Ctrl+C")).gap());
             let gif = self.gif.borrow().clone();
             let save = if movie {
                 key(T::SaveClip, "Ctrl+S")
@@ -1757,32 +1944,16 @@ impl Home {
             NEW => app::begin(Mode::Snip),
             SNIP_TRANSLATE => app::begin(Mode::Translate),
             SNIP_PIN => app::begin(Mode::Pin),
+            NEW_LATER => self.choose_delay(),
+            WAYS => self.choose_way(),
             SETTINGS => app::open_settings(),
-            IN_PLACE => {
-                let on = !app::cfg().translate_in_place;
-                app::update_cfg(|c| c.translate_in_place = on);
-                self.buttons();
-                if on {
+            TRANSLATE if !self.is_movie() => {
+                if self.translated.get() {
+                    self.hide_translation();
+                } else {
                     // Кнопку нажали ради этого снимка: он и должен оказаться в буфере обмена.
                     self.wanted.set(true);
-                    self.translate_here(false);
-                } else {
-                    self.stop_placing();
-                    self.place_approved.set(false);
-                    self.wanted.set(false);
-                    self.question.borrow_mut().take();
-                    self.set_status("", false);
-                    self.swap(None, true);
-                }
-            }
-            TRANSLATE if !self.is_movie() => {
-                let on = !app::cfg().translate_all;
-                app::update_cfg(|c| c.translate_all = on);
-                self.buttons();
-                // Переведённый снимок переводить ещё раз незачем: в окне нужен оригинал.
-                let plain = self.pic.borrow().as_ref().and_then(|p| p.plain.clone());
-                if on && let Some(s) = plain.or_else(|| self.picture()) {
-                    app::translate_next(win::window_rect(self.hwnd.get()), s);
+                    self.show_translation(false);
                 }
             }
             TRANSLATE | TEXT => {
@@ -2051,6 +2222,7 @@ impl Handler for Home {
             }
             WM_FRAME => self.frame_ready(),
             WM_ASK => self.ask(),
+            WM_NEW_SETTINGS => self.follow_language(),
             WM_GETMINMAXINFO => {
                 let m = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
                 let (w, h) = self.outer(self.min_w.get(), self.header() + self.footer());

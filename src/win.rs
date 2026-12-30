@@ -11,7 +11,7 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -139,6 +139,19 @@ fn set_dwm_flag(hwnd: HWND, attr: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIB
 
 pub fn dark_title(hwnd: HWND, dark: bool) {
     set_dwm_flag(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+}
+
+/// Скругляет углы окна без заголовка. До Windows 11 углы остаются прямыми.
+pub fn round_corners(hwnd: HWND) {
+    let v = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &v as *const _ as *const _,
+            size_of_val(&v) as u32,
+        );
+    }
 }
 
 pub fn no_animation(hwnd: HWND) {

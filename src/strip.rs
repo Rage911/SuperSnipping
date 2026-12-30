@@ -1,7 +1,7 @@
 //! Панель кнопок, которую рисуем сами: одинаковая на всех окнах программы.
 
 use crate::draw::{Canvas, Color, Fonts, Theme, text_width};
-use crate::util::{inside, lparam_xy, px, rect, rw, w};
+use crate::util::{inside, lparam_xy, px, rect, rh, rw, w};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT};
@@ -84,6 +84,15 @@ impl Btn {
         self.primary = true;
         self
     }
+
+    /// Одна стрелка меню без значка и подписи: часть соседней кнопки.
+    pub fn arrow(id: u16, tip: &str) -> Btn {
+        Btn::new(id, Face::None, "", tip).menu()
+    }
+
+    fn is_arrow(&self) -> bool {
+        self.menu && self.label.is_empty() && self.face == Face::None
+    }
 }
 
 pub struct Strip {
@@ -125,8 +134,7 @@ impl Strip {
             if b.menu {
                 bw += p(14);
             }
-            // Одна стрелка меню без значка и подписи: часть соседней кнопки.
-            if b.menu && b.label.is_empty() && b.face == Face::None {
+            if b.is_arrow() {
                 bw = p(20);
                 x -= p(2);
             }
@@ -204,7 +212,7 @@ impl Strip {
     pub fn paint(&self, c: &mut Canvas, fonts: &Fonts, th: &Theme, dpi: u32) {
         let p = |v| px(v, dpi);
         let btns = self.btns.borrow();
-        for b in btns.iter() {
+        for (i, b) in btns.iter().enumerate() {
             let r = b.rc;
             let k = dpi as f32 / 96.0;
             if b.gap {
@@ -230,6 +238,18 @@ impl Strip {
                     th.accent
                 };
                 c.pix().round_rect(&r, 5.0 * k, col);
+                // Главная кнопка и её стрелка выглядят как одна: там, где они сходятся,
+                // углы не скругляем.
+                let side = p(6);
+                let joint = rect(r.right - side, r.top, side, rh(&r));
+                if btns.get(i + 1).is_some_and(|n| n.primary && n.is_arrow()) {
+                    c.pix().fill(&joint, col);
+                }
+                if b.is_arrow() {
+                    c.pix().fill(&rect(r.left, r.top, side, rh(&r)), col);
+                    let line = rect(r.left, r.top + p(6), p(1), p(HEIGHT - 20));
+                    c.pix().fill(&line, mix(th.accent, th.on_accent));
+                }
             } else if let Some(col) = back.filter(|_| !dot) {
                 c.pix().round_rect(&r, 5.0 * k, col);
             }
@@ -289,8 +309,7 @@ impl Strip {
                 c.text(&b.label, &t, fonts.ui, ink, DT_LEFT);
             }
             if b.menu {
-                let alone = b.label.is_empty() && b.face == Face::None;
-                let x = if alone {
+                let x = if b.is_arrow() {
                     (r.left + r.right) / 2
                 } else {
                     r.right - p(12)

@@ -2,7 +2,7 @@
 
 use crate::api::{self, Access};
 use crate::app;
-use crate::config::{Config, Prompt, Reader, Service};
+use crate::config::{Config, JPEG_QUALITY, Prompt, Reader, Service};
 use crate::hotkey::{self, Combo};
 use crate::i18n::{NAMES, T, t, tf};
 use crate::secrets;
@@ -61,8 +61,12 @@ const LOCAL_LIST: i32 = 45;
 const LOCAL_DELETE: i32 = 46;
 const REMEMBER: i32 = 47;
 const ON_TOP: i32 = 48;
+const UPDATES: i32 = 49;
+const QUALITY: i32 = 50;
+const QUALITY_VALUE: i32 = 51;
+/// Этого сообщения ползунка в библиотеке нет.
+const TBM_GETPOS: u32 = WM_USER;
 
-const FORMATS: [Format; 2] = [Format::Webp, Format::Png];
 const READERS: [Reader; 2] = [Reader::Model, Reader::Windows];
 
 /// Черновик: настройки меняются только после «Применить» или «ОК».
@@ -144,7 +148,9 @@ impl Settings {
         let cfg = (*app::cfg()).clone();
         let (cx, cy) = cursor();
         let mon = monitor_at(cx, cy);
-        let dpi = dpi_at(&mon);
+        // Размер у окна постоянный. На низком экране с крупным масштабом делаем его мельче,
+        // иначе нижние кнопки ушли бы под панель задач.
+        let dpi = dpi_at(&mon).min((rh(&work_area(&mon)) * 96 / 628) as u32);
         let keys = Service::ALL.map(secrets::load).to_vec();
         let combos =
             [&cfg.hotkey_snip, &cfg.hotkey_translate, &cfg.hotkey_area].map(|s| Combo::parse(s));
@@ -198,7 +204,7 @@ impl Settings {
             rx,
         });
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = rect(0, 0, px(540, dpi), px(556, dpi));
+        let mut r = rect(0, 0, px(540, dpi), px(584, dpi));
         unsafe {
             let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
                 &mut r,
@@ -382,7 +388,7 @@ impl Settings {
             WS_TABSTOP.0 | WS_CLIPSIBLINGS.0,
             NONE,
             TABS,
-            (10, 10, 520, 494),
+            (10, 10, 520, 522),
         );
         for (i, key) in [T::TabGeneral, T::TabTranslate].into_iter().enumerate() {
             let mut s = w(t(key));
@@ -403,12 +409,12 @@ impl Settings {
 
         self.check(0, EXIT, T::ExitOnClose, 46);
         self.check(0, AUTOSTART, T::Autostart, 72);
-        self.check(0, HOTKEYS, T::HotkeysOn, 104);
+        self.check(0, HOTKEYS, T::HotkeysOn, 98);
         for (i, key) in [T::HotkeySnip, T::HotkeyTranslate, T::HotkeyArea]
             .into_iter()
             .enumerate()
         {
-            let y = 130 + 29 * i as i32;
+            let y = 124 + 29 * i as i32;
             self.add(
                 Some(0),
                 wide!("STATIC"),
@@ -427,33 +433,52 @@ impl Settings {
             SS_NOPREFIX.0,
             NONE,
             -1,
-            (46, 220, 460, 34),
+            (46, 214, 460, 34),
         );
-        self.check(0, AUTOSAVE, T::AutoSave, 266);
-        self.label(0, T::FolderLabel, 296);
-        self.edit(0, FOLDER, ES_AUTOHSCROLL | ES_READONLY, (160, 296, 246, 24));
-        self.button(Some(0), CHANGE, t(T::Change), (414, 295, 92, 26));
-        self.label(0, T::FormatLabel, 330);
+        self.check(0, AUTOSAVE, T::AutoSave, 252);
+        self.label(0, T::FolderLabel, 282);
+        self.edit(0, FOLDER, ES_AUTOHSCROLL | ES_READONLY, (160, 282, 246, 24));
+        self.button(Some(0), CHANGE, t(T::Change), (414, 281, 92, 26));
+        self.label(0, T::FormatLabel, 316);
         self.combo(
             0,
             FORMAT,
             false,
-            330,
+            316,
             346,
-            &[t(T::FormatWebp), t(T::FormatPng)],
+            &Format::ALL.map(|f| {
+                t(match f {
+                    Format::Webp => T::FormatWebp,
+                    Format::Png => T::FormatPng,
+                    Format::Jpeg => T::FormatJpeg,
+                })
+            }),
         );
-        self.label(0, T::GifLimitLabel, 372);
+        self.label(0, T::JpegQuality, 346);
+        self.add(
+            Some(0),
+            TRACKBAR_CLASSW,
+            "",
+            WS_TABSTOP.0 | TBS_NOTICKS,
+            NONE,
+            QUALITY,
+            (152, 346, 290, 26),
+        );
+        let (value, at) = (wide!("STATIC"), (450, 350, 56, 20));
+        self.add(Some(0), value, "", 0, NONE, QUALITY_VALUE, at);
+        self.label(0, T::GifLimitLabel, 380);
         for (id, unit, x) in [
             (GIF_SECONDS, T::Seconds, 160),
             (GIF_MEGABYTES, T::Megabytes, 280),
         ] {
-            self.edit(0, id, ES_NUMBER | ES_AUTOHSCROLL, (x, 372, 50, 24));
+            self.edit(0, id, ES_NUMBER | ES_AUTOHSCROLL, (x, 380, 50, 24));
             let text = wide!("STATIC");
-            self.add(Some(0), text, t(unit), 0, NONE, -1, (x + 56, 376, 56, 20));
+            self.add(Some(0), text, t(unit), 0, NONE, -1, (x + 56, 384, 56, 20));
         }
-        self.note(0, -1, t(T::GifLimitNote), 402, 34);
-        self.check(0, REMEMBER, T::RememberPlace, 442);
-        self.check(0, ON_TOP, T::MainOnTop, 468);
+        self.note(0, -1, t(T::GifLimitNote), 408, 34);
+        self.check(0, REMEMBER, T::RememberPlace, 448);
+        self.check(0, ON_TOP, T::MainOnTop, 474);
+        self.check(0, UPDATES, T::CheckUpdates, 500);
 
         self.label(1, T::ServiceLabel, 48);
         self.combo(
@@ -532,10 +557,10 @@ impl Settings {
         );
         self.group.set(Group::Always);
 
-        self.button(None, ABOUT, t(T::About), (10, 516, 130, 28));
-        self.button(None, OK, t(T::Ok), (218, 516, 100, 28));
-        self.button(None, CANCEL, t(T::Cancel), (324, 516, 100, 28));
-        self.button(None, APPLY, t(T::Apply), (430, 516, 100, 28));
+        self.button(None, ABOUT, t(T::About), (10, 544, 130, 28));
+        self.button(None, OK, t(T::Ok), (218, 544, 100, 28));
+        self.button(None, CANCEL, t(T::Cancel), (324, 544, 100, 28));
+        self.button(None, APPLY, t(T::Apply), (430, 544, 100, 28));
     }
 
     // ---- Чтение и запись полей ----
@@ -581,7 +606,7 @@ impl Settings {
         };
         let index = |i: Option<usize>| i.unwrap_or(0);
 
-        let format = index(FORMATS.iter().position(|f| *f == cfg.format));
+        let format = index(Format::ALL.iter().position(|f| *f == cfg.format));
         // Первым в списке стоит «как у приложения».
         let target = index(NAMES.iter().position(|n| n.0 == cfg.target).map(|i| i + 1));
         self.put(GIF_SECONDS, &cfg.gif_seconds.to_string());
@@ -589,6 +614,12 @@ impl Settings {
         self.send(GIF_SECONDS, EM_SETLIMITTEXT, 4, 0);
         self.send(GIF_MEGABYTES, EM_SETLIMITTEXT, 3, 0);
         self.send(FORMAT, CB_SETCURSEL, format, 0);
+        let (low, high) = (*JPEG_QUALITY.start(), *JPEG_QUALITY.end());
+        self.send(QUALITY, TBM_SETRANGEMIN, 0, low as isize);
+        self.send(QUALITY, TBM_SETRANGEMAX, 0, high as isize);
+        self.send(QUALITY, TBM_SETPAGESIZE, 0, 5);
+        self.send(QUALITY, TBM_SETPOS, 1, cfg.jpeg_quality as isize);
+        self.show_quality();
         self.send(SERVICE, CB_SETCURSEL, slot(cfg.service), 0);
         self.send(TARGET, CB_SETCURSEL, target, 0);
         self.send(AUTO_DOWNLOAD, BM_SETCHECK, cfg.auto_download as usize, 0);
@@ -596,6 +627,7 @@ impl Settings {
         self.send(EXIT, BM_SETCHECK, cfg.exit_on_close as usize, 0);
         self.send(REMEMBER, BM_SETCHECK, cfg.remember_place as usize, 0);
         self.send(ON_TOP, BM_SETCHECK, cfg.on_top as usize, 0);
+        self.send(UPDATES, BM_SETCHECK, cfg.check_updates as usize, 0);
         self.send(HOTKEYS, BM_SETCHECK, cfg.hotkeys_enabled as usize, 0);
         self.send(AUTOSAVE, BM_SETCHECK, cfg.autosave as usize, 0);
         self.put(FOLDER, &cfg.save_dir.to_string_lossy());
@@ -607,6 +639,16 @@ impl Settings {
         self.filling.set(false);
         self.enable();
         self.touch(false);
+    }
+
+    /// Насколько сжимать JPEG. Ползунок нужен и при другом формате: в JPEG можно сохранить и
+    /// отдельный снимок.
+    fn quality(&self) -> u8 {
+        self.send(QUALITY, TBM_GETPOS, 0, 0) as u8
+    }
+
+    fn show_quality(&self) {
+        self.put(QUALITY_VALUE, &format!("{} %", self.quality()));
     }
 
     fn enable(&self) {
@@ -969,7 +1011,8 @@ impl Settings {
         let name = |c: Option<Combo>| c.map_or(String::new(), |c| c.to_string());
         cfg.gif_seconds = number(GIF_SECONDS);
         cfg.gif_megabytes = number(GIF_MEGABYTES);
-        cfg.format = FORMATS[self.selected(FORMAT)];
+        cfg.format = Format::ALL[self.selected(FORMAT)];
+        cfg.jpeg_quality = self.quality();
         cfg.exit_on_close = self.checked(EXIT);
         cfg.hotkeys_enabled = on;
         cfg.autosave = self.checked(AUTOSAVE);
@@ -979,6 +1022,7 @@ impl Settings {
         cfg.hotkey_area = name(combos[2]);
         cfg.remember_place = self.checked(REMEMBER);
         cfg.on_top = self.checked(ON_TOP);
+        cfg.check_updates = self.checked(UPDATES);
         cfg.auto_download = self.checked(AUTO_DOWNLOAD);
         cfg.target = match self.selected(TARGET) {
             0 => "auto".into(),
@@ -1073,7 +1117,9 @@ impl Settings {
 
     fn command(&self, id: i32, note: u32) {
         let edited = match id {
-            EXIT | AUTOSTART | HOTKEYS | AUTOSAVE | AUTO_DOWNLOAD | REMEMBER => note == BN_CLICKED,
+            EXIT | AUTOSTART | HOTKEYS | AUTOSAVE | AUTO_DOWNLOAD | REMEMBER | ON_TOP | UPDATES => {
+                note == BN_CLICKED
+            }
             SERVICE | FORMAT | READER | TARGET | PROMPTS => note == CBN_SELCHANGE,
             MODEL => note == CBN_SELCHANGE || note == CBN_EDITCHANGE,
             URL | KEY | PROMPT_NAME | PROMPT_TEXT | GIF_SECONDS | GIF_MEGABYTES | FOLDER => {
@@ -1269,6 +1315,10 @@ impl Handler for Settings {
                 unsafe {
                     let _ = SetFocus(Some(f));
                 }
+            }
+            WM_HSCROLL if lp.0 == self.item(QUALITY).0 as isize => {
+                self.show_quality();
+                self.touch(true);
             }
             WM_CTLCOLORSTATIC => unsafe {
                 let dc = HDC(wp.0 as *mut _);

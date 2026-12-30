@@ -320,9 +320,13 @@ fn records_video_that_opens() {
                 assert!(tx.send(r).is_ok());
             },
         );
-        // Кодировщик загружается до секунды, а рядом с другими тестами и дольше. Только потом
-        // начинаются кадры.
-        std::thread::sleep(Duration::from_millis(2500));
+        // Кодировщик загружается до секунды, а рядом с другими тестами и дольше. Считаем время
+        // от первого кадра, как и сама программа.
+        let begin = Instant::now();
+        while r.started.get().is_none() && begin.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(1200));
         assert!(r.active());
         r.stop();
         let f = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
@@ -757,7 +761,7 @@ fn samples_are_translated_in_place() {
             a.elapsed()
         );
         let name = format!("{}-{to}.png", p.file_stem().unwrap().to_string_lossy());
-        out.save(&dir.join("out").join(name)).unwrap();
+        out.save(&dir.join("out").join(name), 100).unwrap();
     };
     std::thread::scope(|s| {
         for f in std::fs::read_dir(dir.join("in")).unwrap() {

@@ -21,6 +21,8 @@ pub const WM_QUIT_CHECK: u32 = WM_APP + 8;
 pub const WM_FRAME: u32 = WM_APP + 9;
 /// Пора задать отложенный вопрос.
 pub const WM_ASK: u32 = WM_APP + 12;
+/// Не пора ли предложить новую версию.
+pub const WM_OFFER: u32 = WM_APP + 13;
 /// Нажат Esc в окне программы.
 pub const WM_ESCAPE: u32 = WM_APP + 3;
 /// Событие значка в трее.

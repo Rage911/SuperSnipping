@@ -1,7 +1,13 @@
 //! Снимок в памяти: пиксели BGRA сверху вниз, альфа всегда 255.
 
 use std::path::Path;
+use windows::Foundation::{PropertyType, PropertyValue};
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat, BitmapPropertySet, BitmapTypedValue,
+};
+use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::RECT;
+use windows::core::{HSTRING, IInspectable};
 
 #[derive(Clone)]
 pub struct Shot {
@@ -15,14 +21,27 @@ pub struct Shot {
 pub enum Format {
     Webp,
     Png,
+    Jpeg,
 }
 
 impl Format {
+    pub const ALL: [Format; 3] = [Format::Webp, Format::Png, Format::Jpeg];
+
     pub fn ext(self) -> &'static str {
         match self {
             Format::Webp => "webp",
             Format::Png => "png",
+            Format::Jpeg => "jpg",
         }
+    }
+
+    /// Формат, который обещает имя файла.
+    pub fn of(path: &Path) -> Option<Format> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        if ext == "jpeg" {
+            return Some(Format::Jpeg);
+        }
+        Format::ALL.into_iter().find(|f| f.ext() == ext)
     }
 }
 
@@ -91,14 +110,43 @@ impl Shot {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let webp = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
-        let data = if webp {
-            self.webp()?
-        } else {
-            self.png_with(png::Compression::Balanced)?
+    /// JPEG силами Windows. Цвет не прореживаем: иначе цветной текст на снимке расплылся бы.
+    /// `quality` в процентах.
+    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
+        const FULL_COLOR: u8 = 3;
+        let encode = || -> windows::core::Result<Vec<u8>> {
+            let options = BitmapPropertySet::new()?;
+            let set = |name: &str, value: IInspectable, kind| {
+                let v = BitmapTypedValue::Create(&value, kind)?;
+                options.Insert(&HSTRING::from(name), &v).map(drop)
+            };
+            let part = PropertyValue::CreateSingle(quality as f32 / 100.0)?;
+            set("ImageQuality", part, PropertyType::Single)?;
+            let color = PropertyValue::CreateUInt8(FULL_COLOR)?;
+            set("JpegYCrCbSubsampling", color, PropertyType::UInt8)?;
+            let out = InMemoryRandomAccessStream::new()?;
+            let id = BitmapEncoder::JpegEncoderId()?;
+            let e = BitmapEncoder::CreateWithEncodingOptionsAsync(id, &out, &options)?.join()?;
+            let (bgra, solid) = (BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore);
+            let (w, h) = (self.w as u32, self.h as u32);
+            e.SetPixelData(bgra, solid, w, h, 96.0, 96.0, &self.px)?;
+            e.FlushAsync()?.join()?;
+            let size = out.Size()? as u32;
+            let r = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
+            r.LoadAsync(size)?.join()?;
+            let mut data = vec![0; size as usize];
+            r.ReadBytes(&mut data)?;
+            Ok(data)
+        };
+        encode().map_err(|e| format!("JPEG: {}", e.message()))
+    }
+
+    /// `quality` важно только для JPEG.
+    pub fn save(&self, path: &Path, quality: u8) -> Result<(), String> {
+        let data = match Format::of(path) {
+            Some(Format::Webp) => self.webp()?,
+            Some(Format::Jpeg) => self.jpeg(quality)?,
+            _ => self.png_with(png::Compression::Balanced)?,
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -243,6 +291,63 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(p, s.px.len()), &s.px[..]);
             libwebp_sys::WebPFree(p as *mut _);
         }
+    }
+
+    /// Красные линии в одну точку на белом: на них потеря цвета видна сильнее всего.
+    #[test]
+    fn jpeg_keeps_thin_coloured_lines() {
+        use windows::Graphics::Imaging::BitmapTransform;
+        use windows::Graphics::Imaging::{BitmapDecoder, ColorManagementMode, ExifOrientationMode};
+        use windows::Storage::Streams::DataWriter;
+        let (w, h) = (64, 48);
+        let mut px = [255u8, 255, 255, 255].repeat((w * h) as usize);
+        for y in 0..h {
+            for x in (0..w).step_by(5) {
+                let i = ((y * w + x) * 4) as usize;
+                px[i..i + 3].copy_from_slice(&[30, 20, 220]);
+            }
+        }
+        let s = Shot::new(w, h, px);
+        let data = s.jpeg(92).unwrap();
+        assert_eq!(&data[..3], [0xff, 0xd8, 0xff]);
+        // Ползунок действительно меняет размер.
+        let size = |q| s.jpeg(q).unwrap().len();
+        assert!(size(30) < size(60) && size(60) < data.len() && data.len() < size(100));
+        let file = InMemoryRandomAccessStream::new().unwrap();
+        let wr = DataWriter::CreateDataWriter(&file.GetOutputStreamAt(0).unwrap()).unwrap();
+        wr.WriteBytes(&data).unwrap();
+        wr.StoreAsync().unwrap().join().unwrap();
+        let d = BitmapDecoder::CreateAsync(&file).unwrap().join().unwrap();
+        let back = d
+            .GetPixelDataTransformedAsync(
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Ignore,
+                &BitmapTransform::new().unwrap(),
+                ExifOrientationMode::IgnoreExifOrientation,
+                ColorManagementMode::DoNotColorManage,
+            )
+            .unwrap()
+            .join()
+            .unwrap()
+            .DetachPixelData()
+            .unwrap();
+        assert_eq!(back.len(), s.px.len());
+        let worst = back
+            .chunks_exact(4)
+            .zip(s.px.chunks_exact(4))
+            .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+            .max();
+        // С прореженным цветом здесь было бы больше сотни.
+        assert!(worst.unwrap() < 40, "{worst:?}");
+    }
+
+    #[test]
+    fn format_is_taken_from_the_file_name() {
+        let of = |s: &str| Format::of(Path::new(s));
+        assert_eq!(of("a.JPG"), Some(Format::Jpeg));
+        assert_eq!(of("a.b.jpeg"), Some(Format::Jpeg));
+        assert_eq!(of("a.webp"), Some(Format::Webp));
+        assert_eq!((of("a.bmp"), of("a")), (None, None));
     }
 
     #[test]

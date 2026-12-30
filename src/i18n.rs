@@ -134,8 +134,9 @@ pub fn tf(key: T, value: &str) -> String {
 }
 
 keys! {
-    New,
     NewTip,
+    DelayTip,
+    DelayIn,
     PinTip,
     OpenWindow,
     Snip,
@@ -246,6 +247,8 @@ keys! {
     FormatLabel,
     FormatWebp,
     FormatPng,
+    FormatJpeg,
+    JpegQuality,
     ServiceLabel,
     ServiceOpenAi,
     UrlLabel,
@@ -327,7 +330,9 @@ keys! {
     AddLanguage,
     AboutSupport,
     TranslateTip,
-    InPlaceTip,
+    WaySnip,
+    WayWindow,
+    WayBoth,
     Live,
     LiveTip,
     LiveWhere,
@@ -335,6 +340,18 @@ keys! {
     LiveInWindow,
     MainOnTop,
     RememberPlace,
+    MoveAsk,
+    MoveNote,
+    MoveOver,
+    MoveOverNote,
+    UpdateAsk,
+    UpdateNote,
+    UpdateNews,
+    UpdateSkip,
+    UpdateLoading,
+    UpdateReady,
+    ErrUpdate,
+    CheckUpdates,
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@ mod capture;
 mod clip;
 mod clipboard;
 mod config;
+mod countdown;
+mod dialog;
 mod draw;
 mod edit;
 mod frame;
@@ -22,6 +24,7 @@ mod language;
 mod layer;
 mod live;
 mod local;
+mod nest;
 mod ocr;
 mod overlay;
 mod panel;
@@ -36,6 +39,7 @@ mod strip;
 mod tests;
 mod track;
 mod translate;
+mod update;
 mod util;
 mod win;
 
@@ -80,6 +84,20 @@ fn allow_dark_menus() {
     }
 }
 
+/// Запускает другую копию программы вместо этой.
+fn launch(exe: &std::path::Path, tray: bool) {
+    if let Err(e) = update::launch(exe, tray) {
+        // После обновления рядом лежит прежняя версия: без неё человек остался бы ни с чем.
+        if update::restore().is_ok() {
+            let _ = update::launch(exe, tray);
+        }
+        let s = util::w(&format!("{}\n{e}", exe.display()));
+        unsafe {
+            MessageBoxW(None, util::pw(&s), wide!("SuperSnipping"), MB_ICONERROR);
+        }
+    }
+}
+
 fn main() {
     log_panics();
     let tray_only = std::env::args().any(|a| a == "--tray");
@@ -95,8 +113,18 @@ fn main() {
             }
             return;
         }
+        // Новая копия должна увидеть, что места уже никто не занимает.
+        let free = || {
+            if let Ok(m) = mutex {
+                let _ = CloseHandle(m);
+            }
+        };
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         allow_dark_menus();
+        if !tray_only && let Some(exe) = nest::settle() {
+            free();
+            return launch(&exe, false);
+        }
         win::register_classes();
         if let Err(e) = app::start() {
             let s = util::w(&e.message());
@@ -106,6 +134,7 @@ fn main() {
         if !tray_only {
             app::open_home();
         }
+        app::look_for_update();
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -122,9 +151,10 @@ fn main() {
             DispatchMessageW(&msg);
         }
         // Окон больше нет, поэтому новый запуск не должен искать среди них наше.
-        if let Ok(m) = mutex {
-            let _ = CloseHandle(m);
-        }
+        free();
         app::wait_for_jobs();
+        if let Some(tray) = app::again() {
+            launch(&update::exe(), tray);
+        }
     }
 }

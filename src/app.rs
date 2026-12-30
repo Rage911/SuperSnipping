@@ -4,6 +4,8 @@ use crate::animate::{Scene, Style};
 use crate::api::Access;
 use crate::clip::{self, Clip, Made};
 use crate::config::{Config, Drawing, LAYOUT, Loaded, Service, data_dir};
+use crate::countdown::Countdown;
+use crate::dialog::{self, Dialog};
 use crate::edit::Mark;
 use crate::home::Home;
 use crate::hotkey::{self, Combo};
@@ -15,6 +17,7 @@ use crate::shot::{Format, Shot};
 use crate::strip::popup;
 use crate::track::Track;
 use crate::translate::{self, Order, Placed, Task};
+use crate::update::{self, Release, Version};
 use crate::util::*;
 use crate::win::{self, Handler, Spec};
 use crate::{clipboard, overlay};
@@ -35,6 +38,8 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
+use windows::Win32::UI::Controls::{TDCBF_NO_BUTTON, TDCBF_YES_BUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, Result, w as wide};
@@ -58,6 +63,8 @@ const START_TIMER: usize = 1;
 const TRAY_TIMER: usize = 2;
 /// Программа ждёт, пока прочитают последнее уведомление.
 const LINGER_TIMER: usize = 3;
+/// Предложить новую версию помешало начатое дело: пробуем ещё раз.
+const OFFER_TIMER: usize = 4;
 const RUN_KEY: PCWSTR = wide!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_NAME: PCWSTR = wide!("SuperSnipping");
 
@@ -75,11 +82,17 @@ pub struct App {
     leaving: Cell<bool>,
     lingering: Cell<bool>,
     chat: RefCell<Option<Rc<Panel>>>,
-    /// Окно, в котором переводятся все новые снимки, пока зажата кнопка «Перевести».
+    /// Окно с текстом перевода того снимка, который открыт в главном окне.
     follower: RefCell<Option<Rc<Panel>>>,
     settings: RefCell<Option<Rc<Settings>>>,
     /// Режим, который начнётся, когда погаснет меню трея.
     pending: Cell<Mode>,
+    /// Идёт отсчёт перед отложенным снимком; главное окно на это время спрятано.
+    countdown: RefCell<Option<Rc<Countdown>>>,
+    /// Вышла новая версия, и о ней ещё не спросили.
+    newer: RefCell<Option<Release>>,
+    /// После завершения программу нужно запустить снова; `true`, если сразу в трей.
+    again: Cell<Option<bool>>,
     taskbar_created: u32,
     /// Файл настроек не удалось прочитать: перед первой записью нужна его копия.
     keep_old: Cell<bool>,
@@ -112,6 +125,11 @@ pub enum Note {
     Progress(u32, u32),
     /// Найден путь элемента, к которому должна прилипнуть пометка.
     Followed(Followed),
+    /// Последний выпуск на GitHub.
+    Latest(Release),
+    /// Новая версия загружается: номер и сколько процентов готово.
+    Updating(Version, u32),
+    Updated(Version, std::result::Result<(), String>),
     /// Перевод прямо на снимке: чем занят и чем закончился. Число это номер заказа.
     Placing(u32, String),
     Placed(u32, Placed),
@@ -284,6 +302,9 @@ pub fn start() -> Result<()> {
         follower: RefCell::default(),
         settings: RefCell::default(),
         pending: Cell::new(Mode::Snip),
+        countdown: RefCell::default(),
+        newer: RefCell::default(),
+        again: Cell::new(None),
         taskbar_created: unsafe { RegisterWindowMessageW(wide!("TaskbarCreated")) },
         keep_old: Cell::new(keep_old),
         notes,
@@ -306,6 +327,7 @@ pub fn start() -> Result<()> {
     });
     tray(NIM_ADD, None);
     clean_temp();
+    update::sweep();
     apply_hotkeys();
     if first_run {
         // Файл создаём сразу: по нему программа узнаёт, что это уже не первый запуск.
@@ -410,7 +432,11 @@ fn tray_menu(x: i32, y: i32) {
     };
     let mut items = vec![
         (1, with_key(t(T::Snip), &c.hotkey_snip), false),
-        (2, with_key(t(T::Translate), &c.hotkey_translate), false),
+        (
+            2,
+            with_key(t(T::HotkeyTranslate), &c.hotkey_translate),
+            false,
+        ),
         (3, t(T::PinArea).to_string(), false),
         (6, t(T::OpenWindow).to_string(), false),
         (0, String::new(), false),
@@ -458,13 +484,26 @@ pub fn start_soon(mode: Mode) {
 // ---- Снимки ----
 
 pub fn begin(mode: Mode) {
+    begin_from(mode, unsafe { GetForegroundWindow() });
+}
+
+/// `back`: окно, которому потом вернуть фокус.
+fn begin_from(mode: Mode, back: HWND) {
     if overlay::is_open() {
         return;
     }
     let a = app();
-    a.return_to.set(unsafe { GetForegroundWindow() });
+    a.return_to.set(back);
+    let countdown = a.countdown.take();
+    if let Some(c) = &countdown {
+        c.close();
+    }
     if let Some(h) = home() {
         win::cloak(h.hwnd(), true);
+        if countdown.is_some() {
+            // Дальше всё как обычно: окно на месте, но на снимок не попадёт.
+            h.unduck();
+        }
     }
     if let Some(p) = follower() {
         win::cloak(p.hwnd(), true);
@@ -479,8 +518,75 @@ pub fn begin(mode: Mode) {
     }
 }
 
+/// Снимок через несколько секунд. За это время можно открыть меню, которое закрылось бы от
+/// нажатия на кнопку: когда отсчёт закончится, экран замрёт вместе с ним.
+pub fn snip_in(seconds: u32) {
+    let Some(h) = home() else { return };
+    match Countdown::start(&win::window_rect(h.hwnd()), seconds) {
+        Ok(c) => {
+            if let Some(old) = app().countdown.replace(Some(c)) {
+                old.close();
+            }
+            h.duck();
+        }
+        Err(e) => notify(&format!("{}\n{}", t(T::ErrCapture), e.message())),
+    }
+}
+
+/// Отсчёт закончился, а если `shoot` не стоит, его отменили.
+pub fn counted(shoot: bool) {
+    let h = home();
+    if shoot {
+        // Начали из главного окна, туда и вернёмся.
+        begin_from(Mode::Snip, h.map(|h| h.hwnd()).unwrap_or_default());
+        return;
+    }
+    if let Some(c) = app().countdown.take() {
+        c.close();
+    }
+    if let Some(h) = h {
+        h.present(true);
+        h.ask_later();
+    }
+}
+
+/// Идёт отсчёт перед отложенным снимком.
+pub fn counting() -> bool {
+    app().countdown.borrow().is_some()
+}
+
 fn follower() -> Option<Rc<Panel>> {
     app().follower.borrow().clone()
+}
+
+/// Окно с текстом относится к снимку в главном окне. Когда там появляется другой, без перевода,
+/// прежний текст только сбивал бы с толку.
+pub fn close_follower() {
+    if let Some(p) = follower() {
+        p.close();
+    }
+}
+
+/// Окно с текстом могли свернуть или закрыть другими, а теперь перевод только в нём.
+pub fn surface_follower() {
+    if let Some(p) = follower() {
+        p.surface();
+    }
+}
+
+/// В окне с текстом попробовали снова: то же делаем и со снимком.
+pub fn retry_snip(approved: bool) {
+    if let Some(h) = home() {
+        h.retry(approved);
+    }
+}
+
+pub fn has_follower() -> bool {
+    app().follower.borrow().is_some()
+}
+
+pub fn is_follower(p: &Panel) -> bool {
+    follower().is_some_and(|f| std::ptr::eq(&*f, p))
 }
 
 /// Возвращает на экран окна, спрятанные на время снимка.
@@ -526,15 +632,26 @@ pub fn cancelled(back: bool) {
         h.ask_later();
     }
     if back {
-        give_focus_back();
+        let ours = home().filter(|h| h.hwnd() == app().return_to.get());
+        if !give_focus_back()
+            && let Some(h) = ours
+        {
+            h.present(false);
+        }
     }
     quit_if_done();
 }
 
 /// Выделение закончено.
 pub fn captured(mode: Mode, at: RECT, shot: Shot) {
+    // Если главного окна на экране нет, для одного текста хватит и окна с текстом.
+    let seen = home().is_some_and(|h| h.on_screen());
     match mode {
-        Mode::Snip => {
+        Mode::Translate if !seen && !cfg().snip_and_translate.on_snip() => {
+            cancelled(true);
+            translate(at, shot);
+        }
+        Mode::Snip | Mode::Translate => {
             let copied = copy_image(&shot);
             let saved = autosave(&shot);
             let from_home = home().is_some_and(|h| h.hwnd() == app().return_to.get());
@@ -545,21 +662,19 @@ pub fn captured(mode: Mode, at: RECT, shot: Shot) {
                     return notify(&e.message());
                 }
             };
-            let next = cfg().translate_all.then(|| shot.clone());
+            let translated = mode == Mode::Translate;
+            if !translated {
+                close_follower();
+            }
             h.put(at, shot, saved, copied);
             uncover();
             let elsewhere = !from_home && give_focus_back();
             h.present(!elsewhere);
-            if cfg().translate_in_place {
-                h.translate_here(false);
+            if translated {
+                h.show_translation(true);
+            } else {
+                h.forget_approval();
             }
-            if let Some(s) = next {
-                translate_next(win::window_rect(h.hwnd()), s);
-            }
-        }
-        Mode::Translate => {
-            cancelled(true);
-            translate(at, shot);
         }
         Mode::Pin => {
             // Главное окно сменится окном области.
@@ -608,12 +723,14 @@ pub fn open_home() {
         Ok(h) => h.present(true),
         Err(e) => notify(&e.message()),
     }
+    offer_later();
 }
 
 /// Открывает запись экрана в главном окне.
 fn open_clip(at: RECT, f: Finished) {
     match need_home(Some(&at)) {
         Ok(h) => {
+            close_follower();
             h.put_clip(at, f.clip, f.limit);
             h.present(true);
         }
@@ -652,6 +769,7 @@ pub fn home_hidden(pos: (i32, i32), drawing: Drawing) {
         update_cfg(|c| c.tray_hint_shown = true);
         notify(t(T::StillRunning));
     }
+    offer_later();
 }
 
 /// Главное окно закрыли.
@@ -661,6 +779,8 @@ pub fn home_closed(pos: (i32, i32), drawing: Drawing) {
     drop(gone);
     remember(pos, drawing);
     a.leaving.set(true);
+    // Вопрос о новой версии успевает раньше, чем программа завершится.
+    offer_later();
     quit_if_done();
 }
 
@@ -725,7 +845,7 @@ pub fn translate(at: RECT, shot: Shot) {
     }
 }
 
-/// Переводит снимок в окне, общем для всех снимков подряд; если его закрыли, открывает снова.
+/// Переводит снимок из главного окна в его окне с текстом; если оно закрыто, открывает.
 pub fn translate_next(at: RECT, shot: Shot) {
     if let Some(p) = follower() {
         return p.next(&at, shot);
@@ -733,6 +853,13 @@ pub fn translate_next(at: RECT, shot: Shot) {
     match Panel::follow(&at, shot) {
         Ok(p) => *app().follower.borrow_mut() = Some(p),
         Err(e) => report(&e.message()),
+    }
+}
+
+/// Загрузить модель разрешили для снимка, а окно с его текстом ждёт её же.
+pub fn approve_text() {
+    if let Some(p) = follower() {
+        p.approve();
     }
 }
 
@@ -777,9 +904,12 @@ pub fn panel_closed(p: &Panel) {
             h.present(true);
         }
     }
-    if follower().is_some_and(|f| std::ptr::eq(&*f, p)) {
+    if is_follower(p) {
         let gone = a.follower.borrow_mut().take();
         drop(gone);
+        if let Some(h) = home() {
+            h.text_closed();
+        }
     }
     a.panels.set(a.panels.get().saturating_sub(1));
     quit_if_done();
@@ -857,10 +987,9 @@ pub fn autosave(s: &Shot) -> Option<Saved> {
         return None;
     }
     // WebP не умеет картинки длиннее 16383 точек.
-    let format = if s.w.max(s.h) > 16383 {
-        Format::Png
-    } else {
-        c.format
+    let format = match c.format {
+        Format::Webp if s.w.max(s.h) > 16383 => Format::Png,
+        f => f,
     };
     let saved = Saved::default();
     let file = new_file(t(T::FileSnip), format.ext());
@@ -868,13 +997,13 @@ pub fn autosave(s: &Shot) -> Option<Saved> {
     Some(saved)
 }
 
-fn write_shot(shot: &Shot, to: Target) -> std::result::Result<(), String> {
+fn write_shot(shot: &Shot, to: Target, quality: u8) -> std::result::Result<(), String> {
     match to {
-        Target::Exact(p) => shot.save(&p),
-        Target::Again(saved) => saved.get().map_or(Ok(()), |p| shot.save(p)),
+        Target::Exact(p) => shot.save(&p, quality),
+        Target::Again(saved) => saved.get().map_or(Ok(()), |p| shot.save(p, quality)),
         Target::New(file, saved) => {
             let p = file.create().map_err(|e| e.to_string())?;
-            shot.save(&p).inspect_err(|_| {
+            shot.save(&p, quality).inspect_err(|_| {
                 let _ = std::fs::remove_file(&p);
             })?;
             let _ = saved.set(p);
@@ -883,7 +1012,7 @@ fn write_shot(shot: &Shot, to: Target) -> std::result::Result<(), String> {
     }
 }
 
-type SaveTask = (Shot, Target, Reporter, Job);
+type SaveTask = (Shot, Target, u8, Reporter, Job);
 
 /// Сохраняет по очереди в одном потоке, чтобы правки не обогнали исходный снимок.
 pub fn save_in_background(s: Shot, to: Target) {
@@ -891,12 +1020,12 @@ pub fn save_in_background(s: Shot, to: Target) {
         static SAVER: Sender<SaveTask> = {
             let (tx, rx) = channel::<SaveTask>();
             std::thread::spawn(move || {
-                for (shot, to, reporter, _job) in rx {
+                for (shot, to, quality, reporter, _job) in rx {
                     let name = match &to {
                         Target::Exact(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()),
                         _ => None,
                     };
-                    match (write_shot(&shot, to), name) {
+                    match (write_shot(&shot, to, quality), name) {
                         (Err(e), _) => reporter.send(Note::SaveFailed(e)),
                         (Ok(()), Some(n)) => reporter.send(Note::Saved(n)),
                         _ => {}
@@ -906,7 +1035,7 @@ pub fn save_in_background(s: Shot, to: Target) {
             tx
         };
     }
-    let task = (s, to, reporter(), Job::start());
+    let task = (s, to, cfg().jpeg_quality, reporter(), Job::start());
     SAVER.with(|tx| {
         let _ = tx.send(task);
     });
@@ -917,12 +1046,9 @@ pub fn ask_save_path(owner: HWND) -> Option<PathBuf> {
     let format = cfg().format;
     let name = new_file(t(T::FileSnip), format.ext());
     let start = format!("{}.{}", name.base, name.ext);
-    ask_path(
-        owner,
-        &start,
-        &["webp", "png"],
-        (format == Format::Png) as usize,
-    )
+    let chosen = Format::ALL.iter().position(|f| *f == format);
+    let exts = Format::ALL.map(Format::ext);
+    ask_path(owner, &start, &exts, chosen.unwrap_or(0))
 }
 
 /// Диалог сохранения. `chosen` это номер расширения, которое предлагается сначала.
@@ -957,9 +1083,11 @@ fn ask_path(owner: HWND, start: &str, exts: &[&str], chosen: usize) -> Option<Pa
         return None;
     }
     let p = PathBuf::from(from_wide(&file));
-    let known = p
-        .extension()
-        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)));
+    let long = exts.contains(&"jpg").then_some("jpeg");
+    let known = p.extension().is_some_and(|e| {
+        let mut all = exts.iter().copied().chain(long);
+        all.any(|x| e.eq_ignore_ascii_case(x))
+    });
     // Для незнакомого расширения дописываем то, что выбрано в списке форматов.
     Some(if known {
         p
@@ -1199,11 +1327,147 @@ pub fn save_gif_as(owner: HWND, from: PathBuf) {
 
 /// Показывает окно «О программе». Пока оно открыто, программа не завершается.
 pub fn about(owner: HWND) {
+    while_open(|| crate::about::show(owner));
+}
+
+/// Показывает окно, которое ждёт ответа. До тех пор программа не завершается.
+fn while_open<R>(show: impl FnOnce() -> R) -> R {
     let a = app();
     panel_opened();
-    crate::about::show(owner);
+    let r = show();
     a.panels.set(a.panels.get().saturating_sub(1));
     quit_if_done();
+    r
+}
+
+// ---- Новая версия ----
+
+/// Узнаёт в фоне, не вышла ли новая версия, но не чаще раза в день.
+pub fn look_for_update() {
+    let c = cfg();
+    if !c.check_updates || !update::is_due(c.updates_checked, update::now()) {
+        return;
+    }
+    let reporter = reporter();
+    std::thread::spawn(move || {
+        if let Some(r) = update::latest() {
+            reporter.send(Note::Latest(r));
+        }
+    });
+}
+
+fn update_checked(skip: Option<Version>) {
+    update_cfg(|c| {
+        c.updates_checked = update::now();
+        if let Some(v) = skip {
+            c.skipped_version = v.to_string();
+        }
+    });
+}
+
+fn offer_later() {
+    if app().newer.borrow().is_some() {
+        post(hwnd().0 as isize, WM_OFFER, 0, 0);
+    }
+}
+
+/// Предлагает новую версию, но не посреди дела: в окне ещё нет снимка, или его уже закрыли.
+fn offer_update() {
+    let a = app();
+    if !cfg().check_updates {
+        a.newer.take();
+        return;
+    }
+    let h = home();
+    let free = match &h {
+        Some(h) => !h.on_screen() || h.is_empty(),
+        None => a.leaving.get(),
+    };
+    if !free || a.newer.borrow().is_none() {
+        return;
+    }
+    // Меню или нажатая кнопка мыши тоже держат мышь.
+    let mouse = !unsafe { GetCapture() }.is_invalid();
+    if mouse
+        || overlay::is_open()
+        || counting()
+        || a.chat.borrow().is_some()
+        || a.settings.borrow().is_some()
+    {
+        unsafe {
+            SetTimer(Some(a.hwnd.get()), OFFER_TIMER, 2000, None);
+        }
+        return;
+    }
+    let Some(r) = a.newer.take() else { return };
+    let text = format!(
+        "{}\n\n<a href=\"{}\">{}</a>",
+        t(T::UpdateNote),
+        update::NEWS,
+        t(T::UpdateNews)
+    );
+    let owner = h.filter(|h| h.on_screen()).map(|h| h.hwnd());
+    let answer = while_open(|| {
+        dialog::show(
+            owner,
+            &Dialog {
+                title: "SuperSnipping",
+                main: &tf(T::UpdateAsk, &r.version.to_string()),
+                text: &text,
+                tick: Some(t(T::UpdateSkip)),
+                buttons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            },
+        )
+    });
+    update_checked((!answer.yes && answer.ticked).then_some(r.version));
+    if !answer.yes {
+        return;
+    }
+    if !update::is_allowed() {
+        // В эту папку писать нельзя: пусть новую версию загрузят сами.
+        let page = w(update::NEWS);
+        return dialog::open_page(None, pw(&page));
+    }
+    let (reporter, job) = (reporter(), Job::start());
+    std::thread::spawn(move || {
+        let v = r.version;
+        reporter.send(Note::Updating(v, 0));
+        let done = update::install(&r, &mut |p| reporter.send(Note::Updating(v, p)));
+        reporter.send(Note::Updated(v, done));
+        drop(job);
+    });
+}
+
+/// Новая версия уже на месте. Перезапускаемся, только если это никому не помешает.
+fn updated(v: Version) {
+    let a = app();
+    if a.leaving.get() {
+        // Окно закрыли, пока версия загружалась: открывать его снова незачем.
+        return announce(&tf(T::UpdateReady, &v.to_string()));
+    }
+    let h = home();
+    // Снимок с рисунком может ждать и в свёрнутом окне, и в трее.
+    let busy = overlay::is_open()
+        || counting()
+        || a.panels.get() > 0
+        || a.settings.borrow().is_some()
+        || h.as_ref().is_some_and(|h| !h.is_empty());
+    let h = h.filter(|h| h.on_screen());
+    if !busy {
+        a.again.set(Some(h.is_none()));
+        win::destroy(a.hwnd.get());
+        return;
+    }
+    let s = tf(T::UpdateReady, &v.to_string());
+    match h {
+        Some(h) => h.set_status(&s, false),
+        None => notify(&s),
+    }
+}
+
+/// Нужно ли запустить программу снова и сразу ли в трей.
+pub fn again() -> Option<bool> {
+    app().again.get()
 }
 
 pub fn open_settings() {
@@ -1314,6 +1578,13 @@ impl Handler for App {
                 self.lingering.set(false);
                 quit_if_done();
             }
+            WM_TIMER if wp.0 == OFFER_TIMER => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), OFFER_TIMER);
+                }
+                offer_update();
+            }
+            WM_OFFER => offer_update(),
             WM_TIMER if wp.0 == TRAY_TIMER => {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TRAY_TIMER);
@@ -1338,14 +1609,15 @@ impl Handler for App {
                             if let Some(h) = home() {
                                 h.saved(&name);
                             }
-                            if !home().is_some_and(|h| h.on_screen()) {
+                            if !counting() && !home().is_some_and(|h| h.on_screen()) {
                                 announce(&tf(T::Saved, &name));
                             }
                         }
                         Note::Animated(version, r) => {
                             let h = home();
-                            // В спрятанном окне состояние никто не увидит.
-                            let seen = h.as_ref().is_some_and(|h| h.on_screen());
+                            // В спрятанном окне состояние никто не увидит. На время отсчёта оно
+                            // спрятано ненадолго, а уведомление попало бы на снимок.
+                            let seen = counting() || h.as_ref().is_some_and(|h| h.on_screen());
                             // Пока файл писался, могли сделать новый снимок или дорисовать
                             // этот. Тогда буфер обмена уже занят ими, и трогать его нельзя.
                             let old = h.as_ref().is_some_and(|h| h.version() != version);
@@ -1422,6 +1694,31 @@ impl Handler for App {
                                 h.placed(job, r);
                             }
                         }
+                        Note::Latest(r) => {
+                            let skipped = cfg().skipped_version == r.version.to_string();
+                            if r.version > Version::own() && !skipped {
+                                *self.newer.borrow_mut() = Some(r);
+                                offer_later();
+                            } else {
+                                update_checked(None);
+                            }
+                        }
+                        Note::Updating(v, percent) => {
+                            if let Some(h) = home() {
+                                let s = tf(T::UpdateLoading, &v.to_string());
+                                h.set_status(&format!("{s}  ·  {percent} %"), false);
+                            }
+                        }
+                        Note::Updated(v, Ok(())) => updated(v),
+                        Note::Updated(_, Err(e)) => {
+                            // При следующем запуске предложим снова.
+                            update_cfg(|c| c.updates_checked = 0);
+                            let s = format!("{}\n{e}", t(T::ErrUpdate));
+                            match home().filter(|h| h.on_screen()) {
+                                Some(h) => h.set_status(&s, true),
+                                None => report(&s),
+                            }
+                        }
                         Note::Followed(f) => {
                             if let Some(h) = home() {
                                 h.followed(f);
@@ -1431,10 +1728,12 @@ impl Handler for App {
                 }
             }
             WM_ENDSESSION if wp.0 != 0 => {
+                self.newer.take();
                 close_windows();
                 wait_for_jobs();
             }
             WM_DESTROY => {
+                self.newer.take();
                 close_windows();
                 hotkey::apply(hwnd, [None; 3]);
                 tray(NIM_DELETE, None);

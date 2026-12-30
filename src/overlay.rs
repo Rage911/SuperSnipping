@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::Result;
 
 const ESC_HOTKEY: i32 = 1;
+const ENTER_HOTKEY: i32 = 2;
 
 struct Overlay {
     mode: Mode,
@@ -89,13 +90,11 @@ fn open_inner(mode: Mode) -> Result<()> {
     )?;
     win::no_animation(hwnd);
     unsafe {
-        // Esc должен работать, даже если Windows не отдаст нам фокус.
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            ESC_HOTKEY,
-            HOT_KEY_MODIFIERS(0),
-            VK_ESCAPE.0 as u32,
-        );
+        // Клавиши должны работать, даже если Windows не отдаст нам фокус: пока в другой программе
+        // открыто меню, она его не отдаёт, и Enter выполнил бы команду из этого меню.
+        for (id, key) in [(ESC_HOTKEY, VK_ESCAPE), (ENTER_HOTKEY, VK_RETURN)] {
+            let _ = RegisterHotKey(Some(hwnd), id, MOD_NOREPEAT, key.0 as u32);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         // Пустое движение мыши даёт право вывести своё окно вперёд.
         let nudge = INPUT {
@@ -228,11 +227,24 @@ impl Overlay {
             return;
         }
         unsafe {
-            let _ = UnregisterHotKey(Some(hwnd), ESC_HOTKEY);
+            for id in [ESC_HOTKEY, ENTER_HOTKEY] {
+                let _ = UnregisterHotKey(Some(hwnd), id);
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         OPEN.set(false);
         win::destroy(hwnd);
+    }
+
+    /// Снимает целиком монитор, на котором мышь.
+    fn finish_all(&self, hwnd: HWND) {
+        let (cx, cy) = cursor();
+        let mut m = monitor_at(cx, cy);
+        m.left -= self.origin.0;
+        m.right -= self.origin.0;
+        m.top -= self.origin.1;
+        m.bottom -= self.origin.1;
+        self.finish(hwnd, &m);
     }
 
     fn finish(&self, hwnd: HWND, sel: &RECT) {
@@ -283,6 +295,7 @@ impl Handler for Overlay {
                     self.finish(hwnd, &sel);
                 }
             }
+            WM_HOTKEY if wp.0 == ENTER_HOTKEY as usize => self.finish_all(hwnd),
             WM_RBUTTONUP | WM_HOTKEY | WM_CLOSE => self.cancel(hwnd, true),
             WM_DESTROY => {
                 OPEN.set(false);
@@ -292,15 +305,7 @@ impl Handler for Overlay {
                 }
             }
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => self.cancel(hwnd, true),
-            WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize => {
-                let (cx, cy) = cursor();
-                let mut m = monitor_at(cx, cy);
-                m.left -= self.origin.0;
-                m.right -= self.origin.0;
-                m.top -= self.origin.1;
-                m.bottom -= self.origin.1;
-                self.finish(hwnd, &m);
-            }
+            WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize => self.finish_all(hwnd),
             WM_ACTIVATE => {
                 if wp.0 & 0xffff != 0 {
                     self.was_active.set(true);

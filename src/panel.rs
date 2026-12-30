@@ -168,6 +168,8 @@ pub struct Panel {
     /// Окно двигали или растягивали руками.
     moved: Cell<bool>,
     ocr_tag: RefCell<Option<String>>,
+    /// На какой язык переводили в прошлый раз.
+    ran_to: Cell<&'static str>,
     /// Что предложить вместо способа, который не сработал.
     offer: Cell<Option<Offer>>,
     /// Человек разрешил загрузить модель для следующего перевода.
@@ -208,11 +210,8 @@ impl Panel {
             self.approved.set(true);
         }
         let hwnd = self.hwnd.get();
+        self.surface();
         unsafe {
-            // Развёрнутое окно этот вызов вернул бы к обычному размеру.
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
             let own = self.moved.get() || app::cfg().remember_place;
             if !own && !IsZoomed(hwnd).as_bool() {
                 // На мониторе с другим масштабом окно сразу меняет размер, и место ищем снова.
@@ -227,14 +226,24 @@ impl Panel {
                     }
                 }
             }
-            // Иначе окно могло бы остаться под другими.
+        }
+        self.run_translate();
+    }
+
+    /// Показывает окно поверх других, не забирая фокус.
+    pub fn surface(&self) {
+        let hwnd = self.hwnd.get();
+        unsafe {
+            // Развёрнутое окно этот вызов вернул бы к обычному размеру.
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             if !self.on_top.get() {
                 let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
             }
         }
-        self.run_translate();
     }
 
     pub fn text(at: &RECT, shot: Shot) -> Result<Rc<Panel>> {
@@ -678,6 +687,7 @@ impl Panel {
             on_top: Cell::new(true),
             moved: Cell::new(false),
             ocr_tag: RefCell::new(None),
+            ran_to: Cell::new(""),
             offer: Cell::new(None),
             approved: Cell::new(false),
             granted: Cell::new(false),
@@ -888,6 +898,7 @@ impl Panel {
             return;
         };
         let shot = shot.borrow().clone();
+        self.ran_to.set(app::cfg().target());
         self.set_text("");
         self.begin_reply();
         self.spawn(Task::Snip(shot));
@@ -998,6 +1009,14 @@ impl Panel {
     }
 
     /// Повторяет перевод другим способом.
+    /// Загружает модель, которой не хватило, и переводит снова.
+    pub fn approve(&self) {
+        if self.offer.get() == Some(Offer::Download) {
+            self.approved.set(true);
+            self.again();
+        }
+    }
+
     fn again(&self) {
         match &self.view {
             View::Translate(_) => self.run_translate(),
@@ -1403,7 +1422,7 @@ impl Panel {
                 let face = Face::Icon('\u{e8c1}');
                 let button = Btn::new(LIVE, face, t(T::Live), t(T::LiveTip));
                 b.push(button.on(live).gap());
-                b.push(Btn::new(LIVE_WHERE, Face::None, "", t(T::LiveWhere)).menu());
+                b.push(Btn::arrow(LIVE_WHERE, t(T::LiveWhere)));
                 if !live {
                     b.push(Btn::new(SHOOT, Face::Icon('\u{f2b7}'), t(T::Translate), ""));
                 }
@@ -1416,7 +1435,7 @@ impl Panel {
                     b.push(stop.danger().gap());
                 } else {
                     b.push(Btn::new(RECORD, Face::Icon('\u{e714}'), &name, t(T::Record)).gap());
-                    b.push(Btn::new(RECORD_FORMAT, Face::None, "", t(T::RecordFormat)).menu());
+                    b.push(Btn::arrow(RECORD_FORMAT, t(T::RecordFormat)));
                 }
                 ways[0] = ways[0].clone().gap();
                 b.extend(ways);
@@ -1634,13 +1653,20 @@ impl Panel {
                 self.ask_model();
             }
             DOWNLOAD => {
-                self.approved.set(true);
-                self.again();
+                self.approve();
+                if app::is_follower(self) {
+                    app::retry_snip(true);
+                }
             }
             USE_LOCAL => self.use_service(Service::Local),
             USE_MYMEMORY => self.use_service(Service::MyMemory),
             ADD_LANGUAGE => app::add_language(),
-            RETRY => self.run_translate(),
+            RETRY => {
+                self.run_translate();
+                if app::is_follower(self) {
+                    app::retry_snip(false);
+                }
+            }
             COPY => self.copy(),
             TOP => {
                 let on = !self.on_top.get();
@@ -1722,6 +1748,13 @@ impl Handler for Panel {
                     self.run_live();
                 }
                 self.buttons();
+                // Язык сменили в параметрах: снимок уже переводится заново, и текст тоже должен.
+                // Модели AI за это берут деньги, поэтому их ответ остаётся.
+                let c = app::cfg();
+                let other = self.ran_to.get() != c.target();
+                if app::is_follower(self) && !c.service.is_ai() && other {
+                    self.run_translate();
+                }
             }
             WM_AREA => {
                 self.hide_from_capture();
